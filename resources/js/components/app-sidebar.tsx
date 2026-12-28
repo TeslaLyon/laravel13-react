@@ -1,5 +1,5 @@
 import { Link } from '@inertiajs/react';
-import { Store, LayoutGrid, Video, House, Users, Images, Clapperboard, HelpCircle, Search, FileText, Crown, MessagesSquare } from 'lucide-react';
+import { Store, LayoutGrid, Video, Radio, House, Users, Images, Clapperboard, HelpCircle, Search, FileText, Crown, MessagesSquare } from 'lucide-react';
 import AppLogo from '@/components/app-logo';
 import { NavFooter } from '@/components/nav-footer';
 import { NavMain } from '@/components/nav-main';
@@ -15,6 +15,7 @@ import {
 } from '@/components/ui/sidebar';
 import { help, home, search } from '@/routes';
 import { index as videosIndex } from '@/routes/videos';
+import { index as liveReplaysIndex } from '@/routes/live-replays';
 import { index as actorsIndex } from '@/routes/actors';
 import { index as pictureIndex } from '@/routes/pictures';
 import { index as channelIndex } from '@/routes/channels';
@@ -36,6 +37,11 @@ const mainNavItems: NavItem[] = [
         title: '视频',
         href: videosIndex(),
         icon: Video,
+    },
+    {
+        title: '直播录播',
+        href: liveReplaysIndex(),
+        icon: Radio,
     },
     {
         title: '演员',

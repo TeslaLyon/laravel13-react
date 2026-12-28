@@ -36,8 +36,10 @@ class ManagePanelProvider extends PanelProvider
             ->sidebarCollapsibleOnDesktop()
             ->navigationGroups([
                 '视频内容管理',
+                '直播录播管理',
                 '片商与演员',
                 '反馈与审核',
+                '财务与钱包',
                 '用户管理',
             ])
             ->discoverResources(in: app_path('Filament/Resources'), for: 'App\\Filament\\Resources')

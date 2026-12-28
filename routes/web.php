@@ -3,6 +3,7 @@
 use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\HomeController;
 use App\Http\Controllers\VideoController;
+use App\Http\Controllers\LiveReplayController;
 use App\Http\Controllers\ActorController;
 use App\Http\Controllers\PictureController;
 use App\Http\Controllers\ChannelController;
@@ -63,6 +64,8 @@ Route::middleware(['throttle:120,1'])->group(function () {
     Route::get('/help/category/{id}', [HelpCenterController::class, 'category'])->name('help.category');
     Route::get('/videos', [VideoController::class, 'index'])->name('videos.index');
     Route::get('/videos/{video}/{slug}', [VideoController::class, 'show'])->name('videos.show');
+    Route::get('/live-replays', [LiveReplayController::class, 'index'])->name('live-replays.index');
+    Route::get('/live-replays/{liveReplay}/{slug}', [LiveReplayController::class, 'show'])->name('live-replays.show');
     Route::get('/actors', [ActorController::class, 'index'])->name('actors.index');
     Route::get('/actors/{actor}/{slug}/{tab?}', [ActorController::class, 'show'])->name('actors.show');
     Route::get('/pictures', [PictureController::class, 'index'])->name('pictures.index');
@@ -164,6 +167,10 @@ Route::middleware(['auth', 'verified', 'throttle:60,1'])->group(function () {
     Route::post('/videos/{video}/{slug}/downloads/{download}/feedback', [VideoDownloadFeedbackController::class, 'store'])
         ->middleware('throttle:10,1')
         ->name('videos.downloads.feedback.store');
+
+    Route::post('/live-replays/{liveReplay}/{slug}/purchase', [LiveReplayController::class, 'purchase'])
+        ->middleware('throttle:10,1')
+        ->name('live-replays.purchase');
 
 
     Route::post('/channels/{channel}/{slug}/subscribe', [ChannelController::class, 'toggleSubscribe'])
