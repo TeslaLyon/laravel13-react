@@ -1,3 +1,13 @@
+export interface LiveReplayStreamer {
+    id: number;
+    name: string;
+    slug: string;
+    avatar?: string | null;
+    platform: string;
+    platform_user_id?: string | null;
+    room_url?: string | null;
+}
+
 export interface LiveReplayTag {
     id: number;
     name: string;
@@ -25,9 +35,11 @@ export interface LiveReplayListItem {
     id: number;
     title: string;
     slug: string;
+    streamer_id?: number | null;
     streamer_name: string;
     streamer_avatar?: string | null;
     platform?: string | null;
+    streamer?: LiveReplayStreamer | null;
     cover_img?: string | null;
     preview_count: number;
     duration_seconds: number;

@@ -6,6 +6,7 @@ use Illuminate\Database\Eloquent\Model;
 use Cog\Contracts\Love\Reactable\Models\Reactable as ReactableInterface;
 use Cog\Laravel\Love\Reactable\Models\Traits\Reactable;
 use Laravel\Scout\Searchable;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 
@@ -75,5 +76,13 @@ class Actor extends Model implements ReactableInterface
     public function photos(): BelongsToMany
     {
         return $this->belongsToMany(Photo::class, 'actor_photo');
+    }
+
+    /**
+     * 可选反向关联：该演员对应的主播档案
+     */
+    public function streamers(): HasMany
+    {
+        return $this->hasMany(Streamer::class);
     }
 }

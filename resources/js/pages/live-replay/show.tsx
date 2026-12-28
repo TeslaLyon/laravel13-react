@@ -4,6 +4,7 @@ import {
     CheckCircle2,
     Clock,
     Copy,
+    ExternalLink,
     Eye,
     FileBox,
     Lock,
@@ -134,23 +135,39 @@ export default function LiveReplayShow({
                         </h1>
 
                         <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-border/60">
-                            <Link
-                                href={`/live-replays?streamer=${encodeURIComponent(replay.streamer_name)}`}
-                                className="flex items-center gap-3 group"
-                            >
-                                <Avatar className="h-11 w-11 border border-border/60">
-                                    <AvatarImage src={replay.streamer_avatar || undefined} alt={replay.streamer_name} />
-                                    <AvatarFallback>{replay.streamer_name.slice(0, 2)}</AvatarFallback>
-                                </Avatar>
-                                <div>
-                                    <div className="text-sm font-semibold text-foreground group-hover:text-primary transition-colors">
-                                        {replay.streamer_name}
+                            <div className="flex items-center gap-3">
+                                <Link
+                                    href={`/live-replays?streamer=${encodeURIComponent(replay.streamer?.name || replay.streamer_name)}`}
+                                    className="flex items-center gap-3 group"
+                                >
+                                    <Avatar className="h-11 w-11 border border-border/60">
+                                        <AvatarImage src={replay.streamer_avatar || undefined} alt={replay.streamer_name} />
+                                        <AvatarFallback>{replay.streamer_name.slice(0, 2)}</AvatarFallback>
+                                    </Avatar>
+                                    <div>
+                                        <div className="text-sm font-semibold text-foreground group-hover:text-primary transition-colors">
+                                            {replay.streamer_name}
+                                        </div>
+                                        <div className="text-xs text-muted-foreground flex items-center gap-1.5 flex-wrap">
+                                            <span>{replay.platform ? `${replay.platform} 主播` : '精选直播主播'}</span>
+                                            {replay.streamer?.platform_user_id && (
+                                                <span className="font-mono text-[11px] bg-muted px-1.5 py-0 rounded">
+                                                    ID: {replay.streamer.platform_user_id}
+                                                </span>
+                                            )}
+                                        </div>
                                     </div>
-                                    <div className="text-xs text-muted-foreground">
-                                        {replay.platform ? `${replay.platform} 主播` : '精选直播主播'}
-                                    </div>
-                                </div>
-                            </Link>
+                                </Link>
+
+                                {replay.streamer?.room_url && (
+                                    <Button asChild variant="outline" size="sm" className="h-8 rounded-full text-xs gap-1">
+                                        <a href={replay.streamer.room_url} target="_blank" rel="noopener noreferrer">
+                                            <span>主页</span>
+                                            <ExternalLink className="w-3 h-3" />
+                                        </a>
+                                    </Button>
+                                )}
+                            </div>
 
                             <div className="flex flex-wrap items-center gap-3 text-xs sm:text-sm text-muted-foreground">
                                 <span className="inline-flex items-center gap-1">

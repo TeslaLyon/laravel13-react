@@ -4,6 +4,7 @@ namespace App\Filament\Resources;
 
 use App\Filament\Resources\LiveReplayResource\Pages;
 use App\Models\LiveReplay;
+use App\Models\Streamer;
 use App\Models\Tag;
 use Filament\Forms;
 use Filament\Forms\Form;
@@ -12,6 +13,7 @@ use Filament\Tables;
 use Filament\Tables\Table;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Livewire\Features\SupportFileUploads\TemporaryUploadedFile;
 
 class LiveReplayResource extends Resource
 {
@@ -25,7 +27,46 @@ class LiveReplayResource extends Resource
 
     protected static ?string $navigationIcon = 'heroicon-o-signal';
 
-    protected static ?int $navigationSort = 1;
+    protected static ?int $navigationSort = 2;
+
+    /**
+     * 为直播录播表单的图片上传组件统一配置 R2 直传及取消/移除清理逻辑
+     */
+    protected static function configureR2ImageUpload(
+        Forms\Components\FileUpload $component,
+        string $directory,
+        int $maxSizeKb = 10240,
+    ): Forms\Components\FileUpload {
+        return $component
+            ->disk('r2')
+            ->directory($directory)
+            ->visibility('public')
+            ->image()
+            ->acceptedFileTypes(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
+            ->maxSize($maxSizeKb)
+            ->fetchFileInformation(false)
+            ->deleteUploadedFileUsing(function (string|TemporaryUploadedFile $file, ?LiveReplay $record): void {
+                // 1. 若是尚未保存的临时上传文件，立即删除临时文件
+                if ($file instanceof TemporaryUploadedFile) {
+                    $file->delete();
+                    return;
+                }
+
+                // 2. 若文件尚未被当前已保存记录引用（如新建页或编辑页刚传完又点取消），立即从 R2 删除
+                if (!LiveReplay::isManagedR2Path($file)) {
+                    return;
+                }
+
+                $cleanPath = ltrim(trim($file), '/');
+                $savedPaths = $record ? $record->extractManagedR2Paths() : [];
+
+                if (!in_array($cleanPath, $savedPaths, true)) {
+                    LiveReplay::deleteR2Files([$cleanPath]);
+                }
+                // 注：已入库且仍被当前记录引用的旧文件，会在点击“保存”后由 LiveReplay::updated 钩子统一清理，
+                // 避免管理员误点移除后放弃编辑/刷新页面导致线上裂图。
+            });
+    }
 
     public static function form(Form $form): Form
     {
@@ -52,16 +93,71 @@ class LiveReplayResource extends Resource
                             ->helperText('留空时保存自动生成')
                             ->maxLength(255),
 
-                        Forms\Components\TextInput::make('streamer_name')
-                            ->label('主播昵称')
+                        Forms\Components\Select::make('streamer_id')
+                            ->label('选择主播')
+                            ->helperText('支持搜索主播昵称、平台或平台 ID；如尚未建档可点击右侧 + 号快速新建，保存时自动同步昵称/头像/平台')
+                            ->relationship('streamer', 'name')
+                            ->getOptionLabelFromRecordUsing(fn (Streamer $record): string => $record->displayOptionLabel())
+                            ->searchable(['name', 'platform', 'platform_user_id'])
+                            ->preload()
+                            ->native(false)
                             ->required()
-                            ->maxLength(120),
+                            ->createOptionForm([
+                                Forms\Components\TextInput::make('name')
+                                    ->label('主播昵称')
+                                    ->required()
+                                    ->maxLength(120),
+                                Forms\Components\Select::make('platform')
+                                    ->label('主直播平台')
+                                    ->options(fn () => config('live_replay.platforms', []))
+                                    ->searchable()
+                                    ->native(false)
+                                    ->required(),
+                                Forms\Components\TextInput::make('platform_user_id')
+                                    ->label('平台 ID / 房间号')
+                                    ->maxLength(128),
+                                Forms\Components\TextInput::make('room_url')
+                                    ->label('直播间 / 主页链接（选填）')
+                                    ->url()
+                                    ->maxLength(500),
+                                Forms\Components\FileUpload::make('avatar')
+                                    ->label('主播头像（选填，上传至 R2）')
+                                    ->disk('r2')
+                                    ->directory('streamers/avatars')
+                                    ->visibility('public')
+                                    ->image()
+                                    ->acceptedFileTypes(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
+                                    ->maxSize(5120)
+                                    ->fetchFileInformation(false),
+                            ])
+                            ->createOptionUsing(function (array $data): int {
+                                $platform = trim((string) $data['platform']);
+                                $platformUserId = filled($data['platform_user_id'] ?? null)
+                                    ? trim((string) $data['platform_user_id'])
+                                    : null;
 
-                        Forms\Components\Select::make('platform')
-                            ->label('直播平台')
-                            ->options(fn () => config('live_replay.platforms', []))
-                            ->searchable()
-                            ->native(false),
+                                if ($platformUserId !== null) {
+                                    $existing = Streamer::query()
+                                        ->where('platform', $platform)
+                                        ->where('platform_user_id', $platformUserId)
+                                        ->first();
+                                    if ($existing) {
+                                        return (int) $existing->id;
+                                    }
+                                }
+
+                                $streamer = Streamer::create([
+                                    'name' => trim((string) $data['name']),
+                                    'platform' => $platform,
+                                    'platform_user_id' => $platformUserId,
+                                    'room_url' => $data['room_url'] ?? null,
+                                    'avatar' => $data['avatar'] ?? null,
+                                    'status' => Streamer::STATUS_ACTIVE,
+                                ]);
+
+                                return (int) $streamer->id;
+                            })
+                            ->columnSpanFull(),
 
                         Forms\Components\Select::make('tags')
                             ->label('标签（用于分类与搜索）')
@@ -130,28 +226,14 @@ class LiveReplayResource extends Resource
                             })
                             ->columnSpanFull(),
 
-                        Forms\Components\FileUpload::make('streamer_avatar')
-                            ->label('主播头像（上传至 R2）')
-                            ->disk('r2')
-                            ->directory('live-replays/avatars')
-                            ->visibility('public')
-                            ->image()
-                            ->imageEditor()
-                            ->acceptedFileTypes(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
-                            ->maxSize(5120)
-                            ->fetchFileInformation(false)
-                            ->helperText('支持 JPG/PNG/WebP/GIF，最大 5MB，自动上传至 Cloudflare R2'),
-
-                        Forms\Components\FileUpload::make('cover_img')
-                            ->label('列表封面图（上传至 R2）')
-                            ->disk('r2')
-                            ->directory('live-replays/covers')
-                            ->visibility('public')
-                            ->image()
-                            ->acceptedFileTypes(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
-                            ->maxSize(10240)
-                            ->fetchFileInformation(false)
-                            ->helperText('建议 16:9 横图，最大 10MB，自动上传至 Cloudflare R2'),
+                        self::configureR2ImageUpload(
+                            Forms\Components\FileUpload::make('cover_img')
+                                ->label('列表封面图（必传，上传至 R2）')
+                                ->required()
+                                ->helperText('建议 16:9 横图，最大 10MB，自动上传至 Cloudflare R2'),
+                            'live-replays/covers',
+                            10240
+                        )->columnSpanFull(),
 
                         Forms\Components\Textarea::make('description')
                             ->label('录播简介')
@@ -212,34 +294,26 @@ class LiveReplayResource extends Resource
                             ->dehydrateStateUsing(fn (bool $state) => $state ? LiveReplay::STATUS_ACTIVE : LiveReplay::STATUS_OFFLINE),
                     ])->columns(2),
 
-                Forms\Components\Section::make('片段宫格缩略图（详情页展示）')
-                    ->description('直接上传该录播各时间段的截图缩略图至 Cloudflare R2，前台将以宫格形式展示并支持点击查看大图。')
+                Forms\Components\Section::make('片段宫格缩略图（必传，详情页展示）')
+                    ->description('至少上传 1 张该录播各时间段的截图缩略图至 Cloudflare R2，前台将以宫格形式展示并支持点击查看大图。')
                     ->schema([
                         Forms\Components\Repeater::make('preview_grid')
-                            ->label('宫格缩略图列表')
+                            ->label('宫格缩略图列表（至少 1 张）')
                             ->schema([
-                                Forms\Components\FileUpload::make('url')
-                                    ->label('缩略图（上传至 R2）')
-                                    ->disk('r2')
-                                    ->directory('live-replays/previews')
-                                    ->visibility('public')
-                                    ->image()
-                                    ->acceptedFileTypes(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
-                                    ->maxSize(10240)
-                                    ->fetchFileInformation(false)
-                                    ->required()
-                                    ->columnSpan(2),
+                                self::configureR2ImageUpload(
+                                    Forms\Components\FileUpload::make('url')
+                                        ->label('缩略图（上传至 R2）')
+                                        ->required(),
+                                    'live-replays/previews',
+                                    10240
+                                )->columnSpan(2),
 
-                                Forms\Components\FileUpload::make('full_url')
-                                    ->label('高清大图（选填，留空复用缩略图）')
-                                    ->disk('r2')
-                                    ->directory('live-replays/previews/full')
-                                    ->visibility('public')
-                                    ->image()
-                                    ->acceptedFileTypes(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
-                                    ->maxSize(15360)
-                                    ->fetchFileInformation(false)
-                                    ->columnSpan(2),
+                                self::configureR2ImageUpload(
+                                    Forms\Components\FileUpload::make('full_url')
+                                        ->label('高清大图（选填，留空复用缩略图）'),
+                                    'live-replays/previews/full',
+                                    15360
+                                )->columnSpan(2),
 
                                 Forms\Components\TextInput::make('timestamp')
                                     ->label('时间点（如 00:15:30）')
@@ -255,7 +329,9 @@ class LiveReplayResource extends Resource
                             ->reorderable()
                             ->collapsible()
                             ->cloneable()
-                            ->defaultItems(0)
+                            ->defaultItems(1)
+                            ->minItems(1)
+                            ->required()
                             ->addActionLabel('添加片段缩略图')
                             ->columnSpanFull(),
                     ]),
@@ -360,6 +436,12 @@ class LiveReplayResource extends Resource
                         LiveReplay::STATUS_ACTIVE => '已上架',
                         LiveReplay::STATUS_OFFLINE => '已下架',
                     ]),
+                Tables\Filters\SelectFilter::make('streamer_id')
+                    ->label('主播')
+                    ->relationship('streamer', 'name')
+                    ->getOptionLabelFromRecordUsing(fn (Streamer $record): string => $record->displayOptionLabel())
+                    ->searchable()
+                    ->preload(),
                 Tables\Filters\SelectFilter::make('platform')
                     ->label('平台')
                     ->options(fn () => config('live_replay.platforms', [])),

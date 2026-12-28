@@ -83,7 +83,10 @@ class LiveReplayController extends Controller
 
                 $query = LiveReplay::query()
                     ->onSale()
-                    ->with(['tags:id,name,name_zh,slug']);
+                    ->with([
+                        'streamer:id,name,slug,avatar,platform,platform_user_id,room_url',
+                        'tags:id,name,name_zh,slug',
+                    ]);
 
                 if ($keyword !== '') {
                     $like = '%' . mb_strtolower($keyword) . '%';
@@ -91,6 +94,11 @@ class LiveReplayController extends Controller
                         $q->whereRaw('LOWER(title) LIKE ?', [$like])
                             ->orWhereRaw('LOWER(streamer_name) LIKE ?', [$like])
                             ->orWhereRaw("LOWER(COALESCE(platform, '')) LIKE ?", [$like])
+                            ->orWhereHas('streamer', function ($sq) use ($like) {
+                                $sq->whereRaw('LOWER(name) LIKE ?', [$like])
+                                    ->orWhereRaw("LOWER(COALESCE(platform_user_id, '')) LIKE ?", [$like])
+                                    ->orWhereRaw("LOWER(CAST(COALESCE(aliases, '[]') AS TEXT)) LIKE ?", [$like]);
+                            })
                             ->orWhereHas('tags', function ($tq) use ($like) {
                                 $tq->whereRaw('LOWER(name) LIKE ?', [$like])
                                     ->orWhereRaw('LOWER(name_zh) LIKE ?', [$like])
@@ -104,7 +112,14 @@ class LiveReplayController extends Controller
                 }
 
                 if ($streamer !== '') {
-                    $query->where('streamer_name', $streamer);
+                    $query->where(function ($q) use ($streamer) {
+                        if (ctype_digit($streamer)) {
+                            $q->where('streamer_id', (int) $streamer);
+                        } else {
+                            $q->where('streamer_name', $streamer)
+                                ->orWhereHas('streamer', fn ($sq) => $sq->where('name', $streamer)->orWhere('slug', $streamer));
+                        }
+                    });
                 }
 
                 if ($tagFilter !== '') {
@@ -173,7 +188,10 @@ class LiveReplayController extends Controller
         }
 
         $liveReplay->increment('views_count');
-        $liveReplay->loadMissing(['tags:id,name,name_zh,slug']);
+        $liveReplay->loadMissing([
+            'streamer:id,name,slug,avatar,platform,platform_user_id,room_url,bio',
+            'tags:id,name,name_zh,slug',
+        ]);
         $user = $request->user();
         $paidOrder = $this->purchaseService->getPaidOrder($user, $liveReplay);
         $hasPurchased = $paidOrder !== null;
@@ -204,9 +222,19 @@ class LiveReplayController extends Controller
                 'id' => $liveReplay->id,
                 'title' => $liveReplay->title,
                 'slug' => $liveReplay->slug,
-                'streamer_name' => $liveReplay->streamer_name,
-                'streamer_avatar' => $liveReplay->resolveMediaUrl($liveReplay->streamer_avatar),
-                'platform' => $liveReplay->platform,
+                'streamer_id' => $liveReplay->streamer_id,
+                'streamer_name' => $liveReplay->streamer?->name ?? $liveReplay->streamer_name,
+                'streamer_avatar' => $liveReplay->resolveMediaUrl($liveReplay->streamer?->avatar ?? $liveReplay->streamer_avatar),
+                'platform' => $liveReplay->streamer?->platform ?? $liveReplay->platform,
+                'streamer' => $liveReplay->streamer ? [
+                    'id' => $liveReplay->streamer->id,
+                    'name' => $liveReplay->streamer->name,
+                    'slug' => $liveReplay->streamer->slug,
+                    'avatar' => $liveReplay->resolveMediaUrl($liveReplay->streamer->avatar),
+                    'platform' => $liveReplay->streamer->platform,
+                    'platform_user_id' => $liveReplay->streamer->platform_user_id,
+                    'room_url' => $liveReplay->streamer->room_url,
+                ] : null,
                 'cover_img' => $liveReplay->resolveMediaUrl($liveReplay->cover_img),
                 'preview_grid' => $previewGrid,
                 'preview_count' => count($previewGrid),
@@ -241,7 +269,10 @@ class LiveReplayController extends Controller
 
                 return LiveReplay::query()
                     ->onSale()
-                    ->with(['tags:id,name,name_zh,slug'])
+                    ->with([
+                        'streamer:id,name,slug,avatar,platform,platform_user_id',
+                        'tags:id,name,name_zh,slug',
+                    ])
                     ->where('id', '!=', $liveReplay->id)
                     ->when(!empty($tagIds), function ($q) use ($liveReplay, $tagIds) {
                         $placeholders = implode(',', array_fill(0, count($tagIds), '?'));
@@ -324,9 +355,18 @@ class LiveReplayController extends Controller
             'id' => $replay->id,
             'title' => $replay->title,
             'slug' => $replay->slug,
-            'streamer_name' => $replay->streamer_name,
-            'streamer_avatar' => $replay->resolveMediaUrl($replay->streamer_avatar),
-            'platform' => $replay->platform,
+            'streamer_id' => $replay->streamer_id,
+            'streamer_name' => $replay->relationLoaded('streamer') && $replay->streamer
+                ? $replay->streamer->name
+                : $replay->streamer_name,
+            'streamer_avatar' => $replay->resolveMediaUrl(
+                $replay->relationLoaded('streamer') && $replay->streamer
+                    ? ($replay->streamer->avatar ?? $replay->streamer_avatar)
+                    : $replay->streamer_avatar
+            ),
+            'platform' => $replay->relationLoaded('streamer') && $replay->streamer
+                ? $replay->streamer->platform
+                : $replay->platform,
             'cover_img' => $replay->resolveMediaUrl($replay->cover_img),
             'preview_count' => $gridCount,
             'duration_seconds' => (int) $replay->duration_seconds,
