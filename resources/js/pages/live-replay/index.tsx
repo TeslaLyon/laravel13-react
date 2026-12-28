@@ -235,7 +235,7 @@ export default function LiveReplayIndex({
                 )}
 
                 {/* 价格筛选 + 排序 */}
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-border/50">
+                <div className="flex flex-wrap items-center justify-between gap-3 mt-1 pt-3.5 border-t border-border/60">
                     <div className="flex items-center gap-1.5">
                         {PRICE_OPTIONS.map((opt) => {
                             const active = (filters.price || 'all') === opt.value;
