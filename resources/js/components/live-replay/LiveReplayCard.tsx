@@ -145,6 +145,21 @@ export function LiveReplayCard({ replay }: LiveReplayCardProps) {
                             ? ` • ${formatVideoPublishTime(replay.recorded_at || replay.created_at)}`
                             : ''}
                     </p>
+
+                    {replay.tags && replay.tags.length > 0 && (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                            {replay.tags.slice(0, 3).map((tag) => (
+                                <Link
+                                    key={tag.id}
+                                    href={`/live-replays?tag=${encodeURIComponent(tag.slug)}`}
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-muted hover:bg-primary/10 text-muted-foreground hover:text-primary transition-colors"
+                                >
+                                    #{tag.name}
+                                </Link>
+                            ))}
+                        </div>
+                    )}
                 </div>
             </div>
         </div>

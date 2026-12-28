@@ -9,6 +9,7 @@ import {
     Lock,
     Radio,
     ShoppingBag,
+    Tag as TagIcon,
     Unlock,
     Wallet,
     MonitorPlay,
@@ -172,6 +173,25 @@ export default function LiveReplayShow({
                         {replay.description && (
                             <div className="rounded-xl bg-muted/50 border border-border/50 p-4 text-sm text-foreground/90 whitespace-pre-line leading-relaxed">
                                 {replay.description}
+                            </div>
+                        )}
+
+                        {/* 标签 */}
+                        {replay.tags && replay.tags.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-2">
+                                <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+                                    <TagIcon className="w-3.5 h-3.5" />
+                                    <span>标签</span>
+                                </span>
+                                {replay.tags.map((tag) => (
+                                    <Link
+                                        key={tag.id}
+                                        href={`/live-replays?tag=${encodeURIComponent(tag.slug)}`}
+                                        className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium bg-muted hover:bg-primary/10 text-foreground/80 hover:text-primary border border-border/50 transition-colors"
+                                    >
+                                        #{tag.name}
+                                    </Link>
+                                ))}
                             </div>
                         )}
                     </div>

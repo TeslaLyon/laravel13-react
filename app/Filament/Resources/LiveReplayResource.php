@@ -4,11 +4,13 @@ namespace App\Filament\Resources;
 
 use App\Filament\Resources\LiveReplayResource\Pages;
 use App\Models\LiveReplay;
+use App\Models\Tag;
 use Filament\Forms;
 use Filament\Forms\Form;
 use Filament\Resources\Resource;
 use Filament\Tables;
 use Filament\Tables\Table;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
 class LiveReplayResource extends Resource
@@ -61,15 +63,95 @@ class LiveReplayResource extends Resource
                             ->searchable()
                             ->native(false),
 
-                        Forms\Components\TextInput::make('streamer_avatar')
-                            ->label('主播头像 URL / 路径')
-                            ->placeholder('images/streamers/xxx.webp 或完整 https:// URL')
-                            ->maxLength(255),
+                        Forms\Components\Select::make('tags')
+                            ->label('标签（用于分类与搜索）')
+                            ->helperText('可多选搜索已有标签，或点击右侧 + 号快速新建')
+                            ->relationship('tags', 'name')
+                            ->getOptionLabelFromRecordUsing(fn (Tag $record): string => $record->name_zh ?: $record->name)
+                            ->multiple()
+                            ->preload()
+                            ->searchable(['name', 'name_zh', 'slug'])
+                            ->createOptionForm([
+                                Forms\Components\TextInput::make('name_zh')
+                                    ->label('标签中文名')
+                                    ->required()
+                                    ->maxLength(64),
+                                Forms\Components\TextInput::make('name')
+                                    ->label('标签英文名 / 标识（选填，留空同中文名）')
+                                    ->maxLength(64),
+                                Forms\Components\TextInput::make('slug')
+                                    ->label('Slug（选填，留空自动生成）')
+                                    ->maxLength(64),
+                            ])
+                            ->createOptionUsing(function (array $data): int {
+                                $nameZh = trim((string) $data['name_zh']);
+                                $name = trim((string) ($data['name'] ?? '')) ?: $nameZh;
 
-                        Forms\Components\TextInput::make('cover_img')
-                            ->label('列表封面图 URL / 路径')
-                            ->placeholder('images/live-replays/cover.webp 或完整 https:// URL')
-                            ->maxLength(255),
+                                $existing = Tag::query()
+                                    ->where('name_zh', $nameZh)
+                                    ->orWhere('name', $name)
+                                    ->first();
+
+                                if ($existing) {
+                                    return (int) $existing->id;
+                                }
+
+                                // 若存在已被软删除的同名标签，直接恢复复用，避免唯一索引冲突
+                                $trashedId = DB::table('tags')
+                                    ->where('name_zh', $nameZh)
+                                    ->orWhere('name', $name)
+                                    ->value('id');
+                                if ($trashedId) {
+                                    DB::table('tags')->where('id', $trashedId)->update(['deleted_at' => null]);
+
+                                    return (int) $trashedId;
+                                }
+
+                                $baseSlug = trim((string) ($data['slug'] ?? ''));
+                                $slug = $baseSlug !== ''
+                                    ? Str::slug($baseSlug)
+                                    : Str::slug($name);
+
+                                if ($slug === '') {
+                                    $slug = 'tag-' . Str::lower(Str::random(8));
+                                }
+
+                                while (DB::table('tags')->where('slug', $slug)->exists()) {
+                                    $slug = Str::limit($slug, 48, '') . '-' . Str::lower(Str::random(4));
+                                }
+
+                                $tag = Tag::create([
+                                    'name' => $name,
+                                    'name_zh' => $nameZh,
+                                    'slug' => $slug,
+                                ]);
+
+                                return (int) $tag->id;
+                            })
+                            ->columnSpanFull(),
+
+                        Forms\Components\FileUpload::make('streamer_avatar')
+                            ->label('主播头像（上传至 R2）')
+                            ->disk('r2')
+                            ->directory('live-replays/avatars')
+                            ->visibility('public')
+                            ->image()
+                            ->imageEditor()
+                            ->acceptedFileTypes(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
+                            ->maxSize(5120)
+                            ->fetchFileInformation(false)
+                            ->helperText('支持 JPG/PNG/WebP/GIF，最大 5MB，自动上传至 Cloudflare R2'),
+
+                        Forms\Components\FileUpload::make('cover_img')
+                            ->label('列表封面图（上传至 R2）')
+                            ->disk('r2')
+                            ->directory('live-replays/covers')
+                            ->visibility('public')
+                            ->image()
+                            ->acceptedFileTypes(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
+                            ->maxSize(10240)
+                            ->fetchFileInformation(false)
+                            ->helperText('建议 16:9 横图，最大 10MB，自动上传至 Cloudflare R2'),
 
                         Forms\Components\Textarea::make('description')
                             ->label('录播简介')
@@ -131,29 +213,43 @@ class LiveReplayResource extends Resource
                     ])->columns(2),
 
                 Forms\Components\Section::make('片段宫格缩略图（详情页展示）')
-                    ->description('添加该录播各时间段的截图缩略图，前台将以宫格形式展示并支持点击查看大图。')
+                    ->description('直接上传该录播各时间段的截图缩略图至 Cloudflare R2，前台将以宫格形式展示并支持点击查看大图。')
                     ->schema([
                         Forms\Components\Repeater::make('preview_grid')
                             ->label('宫格缩略图列表')
                             ->schema([
-                                Forms\Components\TextInput::make('url')
-                                    ->label('缩略图 URL / 路径')
+                                Forms\Components\FileUpload::make('url')
+                                    ->label('缩略图（上传至 R2）')
+                                    ->disk('r2')
+                                    ->directory('live-replays/previews')
+                                    ->visibility('public')
+                                    ->image()
+                                    ->acceptedFileTypes(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
+                                    ->maxSize(10240)
+                                    ->fetchFileInformation(false)
                                     ->required()
-                                    ->maxLength(500)
                                     ->columnSpan(2),
 
-                                Forms\Components\TextInput::make('full_url')
-                                    ->label('高清大图 URL（选填，留空复用缩略图）')
-                                    ->maxLength(500)
+                                Forms\Components\FileUpload::make('full_url')
+                                    ->label('高清大图（选填，留空复用缩略图）')
+                                    ->disk('r2')
+                                    ->directory('live-replays/previews/full')
+                                    ->visibility('public')
+                                    ->image()
+                                    ->acceptedFileTypes(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
+                                    ->maxSize(15360)
+                                    ->fetchFileInformation(false)
                                     ->columnSpan(2),
 
                                 Forms\Components\TextInput::make('timestamp')
                                     ->label('时间点（如 00:15:30）')
-                                    ->maxLength(32),
+                                    ->maxLength(32)
+                                    ->columnSpan(2),
 
                                 Forms\Components\TextInput::make('label')
                                     ->label('片段备注（选填）')
-                                    ->maxLength(64),
+                                    ->maxLength(64)
+                                    ->columnSpan(2),
                             ])
                             ->columns(4)
                             ->reorderable()
@@ -217,6 +313,17 @@ class LiveReplayResource extends Resource
                     ->badge()
                     ->color('info'),
 
+                Tables\Columns\TextColumn::make('tags.name_zh')
+                    ->label('标签')
+                    ->state(fn (LiveReplay $record) => $record->tags
+                        ->map(fn (Tag $tag) => $tag->name_zh ?: $tag->name)
+                        ->values()
+                        ->all())
+                    ->badge()
+                    ->limitList(3)
+                    ->color('warning')
+                    ->placeholder('-'),
+
                 Tables\Columns\TextColumn::make('price')
                     ->label('售价')
                     ->sortable()
@@ -256,6 +363,13 @@ class LiveReplayResource extends Resource
                 Tables\Filters\SelectFilter::make('platform')
                     ->label('平台')
                     ->options(fn () => config('live_replay.platforms', [])),
+                Tables\Filters\SelectFilter::make('tags')
+                    ->label('标签')
+                    ->relationship('tags', 'name')
+                    ->getOptionLabelFromRecordUsing(fn (Tag $record): string => $record->name_zh ?: $record->name)
+                    ->multiple()
+                    ->searchable()
+                    ->preload(),
             ])
             ->actions([
                 Tables\Actions\EditAction::make(),

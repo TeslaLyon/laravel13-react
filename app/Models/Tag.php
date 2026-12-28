@@ -29,4 +29,13 @@ class Tag extends Model implements ReactableInterface
     {
         return $this->belongsToMany(Product::class);
     }
+
+    /**
+     * 关联：拥有该标签的所有直播录播 (多对多)
+     */
+    public function liveReplays(): BelongsToMany
+    {
+        return $this->belongsToMany(LiveReplay::class, 'live_replay_tag')
+            ->withTimestamps();
+    }
 }

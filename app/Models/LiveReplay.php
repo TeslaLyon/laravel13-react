@@ -7,8 +7,10 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\SoftDeletes;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 
 class LiveReplay extends Model
@@ -64,6 +66,12 @@ class LiveReplay extends Model
     {
         return $this->hasMany(LiveReplayOrder::class)
             ->where('status', LiveReplayOrderStatus::PAID->value);
+    }
+
+    public function tags(): BelongsToMany
+    {
+        return $this->belongsToMany(Tag::class, 'live_replay_tag')
+            ->withTimestamps();
     }
 
     // ==================== 查询作用域 ====================
@@ -184,8 +192,26 @@ class LiveReplay extends Model
             return $trimmed;
         }
 
-        $cdnBase = rtrim((string) config('app.cdn_url', ''), '/');
         $cleanPath = ltrim($trimmed, '/');
+
+        // 后台通过 Filament 上传至 Cloudflare R2 的图片路径（live-replays/...）
+        if (str_starts_with($cleanPath, 'live-replays/')) {
+            $r2BaseUrl = rtrim((string) config('filesystems.disks.r2.url'), '/');
+            if ($r2BaseUrl !== '') {
+                return "{$r2BaseUrl}/{$cleanPath}";
+            }
+
+            try {
+                $url = Storage::disk('r2')->url($cleanPath);
+                if (!empty($url)) {
+                    return $url;
+                }
+            } catch (\Throwable) {
+                // 回退至 CDN 域名或相对路径
+            }
+        }
+
+        $cdnBase = rtrim((string) config('app.cdn_url', ''), '/');
 
         return $cdnBase !== '' ? "{$cdnBase}/{$cleanPath}" : '/' . $cleanPath;
     }

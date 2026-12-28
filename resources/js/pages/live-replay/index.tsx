@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Deferred, Head, router } from '@inertiajs/react';
-import { Radio, Search, X } from 'lucide-react';
+import { Radio, Search, Tag as TagIcon, X } from 'lucide-react';
 import {
     LiveReplayCard,
     LiveReplayCardSkeleton,
@@ -9,12 +9,13 @@ import { VideoPagination } from '@/components/VideoPagination';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import type { PaginatedResponse } from '@/types/video';
-import type { LiveReplayFilters, LiveReplayListItem } from '@/types/live-replay';
+import type { LiveReplayFilters, LiveReplayListItem, LiveReplayTag } from '@/types/live-replay';
 
 interface LiveReplayIndexProps {
     replays?: PaginatedResponse<LiveReplayListItem>;
     filters: LiveReplayFilters;
     platforms: string[];
+    availableTags: LiveReplayTag[];
 }
 
 const SORT_OPTIONS = [
@@ -35,6 +36,7 @@ export default function LiveReplayIndex({
     replays,
     filters,
     platforms,
+    availableTags,
 }: LiveReplayIndexProps) {
     const [keyword, setKeyword] = useState(filters.q || '');
 
@@ -43,6 +45,7 @@ export default function LiveReplayIndex({
             q: filters.q || '',
             platform: filters.platform || '',
             streamer: filters.streamer || '',
+            tag: filters.tag || '',
             price: filters.price || 'all',
             sort: filters.sort || 'latest',
             ...patch,
@@ -71,7 +74,12 @@ export default function LiveReplayIndex({
         filters.q ||
         (filters.platform && filters.platform !== 'all') ||
         filters.streamer ||
+        filters.tag ||
         (filters.price && filters.price !== 'all')
+    );
+
+    const activeTagObj = availableTags?.find(
+        (t) => t.slug === filters.tag || String(t.id) === filters.tag || t.name === filters.tag
     );
 
     return (
@@ -96,7 +104,7 @@ export default function LiveReplayIndex({
                         <Input
                             value={keyword}
                             onChange={(e) => setKeyword(e.target.value)}
-                            placeholder="搜索标题、主播或平台..."
+                            placeholder="搜索标题、主播、平台或标签..."
                             className="pl-9 pr-8 h-9 rounded-full"
                         />
                         {keyword && (
@@ -164,6 +172,19 @@ export default function LiveReplayIndex({
                         </button>
                     )}
 
+                    {/* 当前选中的标签筛选芯片 */}
+                    {filters.tag && (
+                        <button
+                            type="button"
+                            onClick={() => navigateWithFilters({ tag: '' })}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-medium bg-amber-500/10 text-amber-700 dark:text-amber-300 border border-amber-500/25"
+                        >
+                            <TagIcon className="w-3 h-3" />
+                            <span>{activeTagObj?.name || filters.tag}</span>
+                            <X className="w-3 h-3" />
+                        </button>
+                    )}
+
                     {hasActiveFilters && (
                         <Button
                             type="button"
@@ -179,6 +200,39 @@ export default function LiveReplayIndex({
                         </Button>
                     )}
                 </div>
+
+                {/* 热门标签栏 */}
+                {availableTags && availableTags.length > 0 && (
+                    <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-none">
+                        <span className="inline-flex items-center gap-1 text-xs text-muted-foreground shrink-0 mr-1">
+                            <TagIcon className="w-3.5 h-3.5" />
+                            <span>标签</span>
+                        </span>
+                        {availableTags.map((tag) => {
+                            const active =
+                                filters.tag === tag.slug ||
+                                filters.tag === String(tag.id) ||
+                                filters.tag === tag.name;
+                            return (
+                                <button
+                                    key={tag.id}
+                                    type="button"
+                                    onClick={() => navigateWithFilters({ tag: active ? '' : tag.slug })}
+                                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs whitespace-nowrap shrink-0 border transition-colors ${
+                                        active
+                                            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40 font-semibold'
+                                            : 'bg-background hover:bg-muted text-muted-foreground hover:text-foreground border-border/70'
+                                    }`}
+                                >
+                                    <span>#{tag.name}</span>
+                                    {typeof tag.count === 'number' && tag.count > 0 && (
+                                        <span className="text-[10px] opacity-65">{tag.count}</span>
+                                    )}
+                                </button>
+                            );
+                        })}
+                    </div>
+                )}
 
                 {/* 价格筛选 + 排序 */}
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-border/50">

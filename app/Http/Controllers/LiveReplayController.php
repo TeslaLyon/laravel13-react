@@ -2,8 +2,11 @@
 
 namespace App\Http\Controllers;
 
+use App\Enums\LiveReplayOrderStatus;
 use App\Enums\LiveReplayPaymentMethod;
 use App\Models\LiveReplay;
+use App\Models\LiveReplayOrder;
+use App\Models\Tag;
 use App\Services\LiveReplayPurchaseService;
 use App\Services\WalletService;
 use Illuminate\Http\JsonResponse;
@@ -31,6 +34,7 @@ class LiveReplayController extends Controller
         $keyword = trim((string) $request->input('q', ''));
         $platform = trim((string) $request->input('platform', ''));
         $streamer = trim((string) $request->input('streamer', ''));
+        $tagFilter = trim((string) $request->input('tag', ''));
         $priceFilter = (string) $request->input('price', 'all');
         $sort = (string) $request->input('sort', 'latest');
 
@@ -44,6 +48,21 @@ class LiveReplayController extends Controller
             ->values()
             ->all();
 
+        $availableTags = Tag::query()
+            ->whereHas('liveReplays', fn ($q) => $q->onSale())
+            ->withCount(['liveReplays' => fn ($q) => $q->onSale()])
+            ->orderByDesc('live_replays_count')
+            ->limit(24)
+            ->get(['id', 'name', 'name_zh', 'slug'])
+            ->map(fn (Tag $tag) => [
+                'id' => $tag->id,
+                'name' => $tag->name_zh ?: $tag->name,
+                'slug' => $tag->slug ?: (string) $tag->id,
+                'count' => (int) ($tag->live_replays_count ?? 0),
+            ])
+            ->values()
+            ->all();
+
         return Inertia::render('live-replay/index', [
             'breadcrumbs' => [
                 ['title' => '首页', 'href' => route('home')],
@@ -53,21 +72,30 @@ class LiveReplayController extends Controller
                 'q' => $keyword,
                 'platform' => $platform,
                 'streamer' => $streamer,
+                'tag' => $tagFilter,
                 'price' => $priceFilter,
                 'sort' => $sort,
             ],
             'platforms' => $platforms,
-            'replays' => Inertia::defer(function () use ($request, $keyword, $platform, $streamer, $priceFilter, $sort) {
+            'availableTags' => $availableTags,
+            'replays' => Inertia::defer(function () use ($request, $keyword, $platform, $streamer, $tagFilter, $priceFilter, $sort) {
                 $user = $request->user();
 
-                $query = LiveReplay::query()->onSale();
+                $query = LiveReplay::query()
+                    ->onSale()
+                    ->with(['tags:id,name,name_zh,slug']);
 
                 if ($keyword !== '') {
                     $like = '%' . mb_strtolower($keyword) . '%';
                     $query->where(function ($q) use ($like) {
                         $q->whereRaw('LOWER(title) LIKE ?', [$like])
                             ->orWhereRaw('LOWER(streamer_name) LIKE ?', [$like])
-                            ->orWhereRaw('LOWER(COALESCE(platform, \'\')) LIKE ?', [$like]);
+                            ->orWhereRaw("LOWER(COALESCE(platform, '')) LIKE ?", [$like])
+                            ->orWhereHas('tags', function ($tq) use ($like) {
+                                $tq->whereRaw('LOWER(name) LIKE ?', [$like])
+                                    ->orWhereRaw('LOWER(name_zh) LIKE ?', [$like])
+                                    ->orWhereRaw('LOWER(slug) LIKE ?', [$like]);
+                            });
                     });
                 }
 
@@ -77,6 +105,18 @@ class LiveReplayController extends Controller
 
                 if ($streamer !== '') {
                     $query->where('streamer_name', $streamer);
+                }
+
+                if ($tagFilter !== '') {
+                    $query->whereHas('tags', function ($tq) use ($tagFilter) {
+                        if (ctype_digit($tagFilter)) {
+                            $tq->where('tags.id', (int) $tagFilter);
+                        } else {
+                            $tq->where('tags.slug', $tagFilter)
+                                ->orWhere('tags.name_zh', $tagFilter)
+                                ->orWhere('tags.name', $tagFilter);
+                        }
+                    });
                 }
 
                 if ($priceFilter === 'free') {
@@ -99,15 +139,13 @@ class LiveReplayController extends Controller
                 $purchasedIds = [];
                 if ($user && $paginator->isNotEmpty()) {
                     $replayIds = $paginator->getCollection()->pluck('id')->all();
-                    $purchasedIds = $user->id
-                        ? \App\Models\LiveReplayOrder::query()
-                            ->where('user_id', $user->id)
-                            ->whereIn('live_replay_id', $replayIds)
-                            ->where('status', \App\Enums\LiveReplayOrderStatus::PAID->value)
-                            ->pluck('live_replay_id')
-                            ->map(fn ($id) => (int) $id)
-                            ->all()
-                        : [];
+                    $purchasedIds = LiveReplayOrder::query()
+                        ->where('user_id', $user->id)
+                        ->whereIn('live_replay_id', $replayIds)
+                        ->where('status', LiveReplayOrderStatus::PAID->value)
+                        ->pluck('live_replay_id')
+                        ->map(fn ($id) => (int) $id)
+                        ->all();
                 }
 
                 $purchasedLookup = array_flip($purchasedIds);
@@ -135,6 +173,7 @@ class LiveReplayController extends Controller
         }
 
         $liveReplay->increment('views_count');
+        $liveReplay->loadMissing(['tags:id,name,name_zh,slug']);
         $user = $request->user();
         $paidOrder = $this->purchaseService->getPaidOrder($user, $liveReplay);
         $hasPurchased = $paidOrder !== null;
@@ -193,14 +232,26 @@ class LiveReplayController extends Controller
                 'has_purchased' => $hasPurchased,
                 'purchased_order_no' => $paidOrder?->order_no,
                 'purchased_at' => $paidOrder?->paid_at?->toISOString(),
+                'tags' => $this->formatTags($liveReplay),
             ],
             'walletBalance' => $walletBalance,
             'paymentMethods' => $this->purchaseService->getPaymentMethods(),
             'relatedReplays' => Inertia::defer(function () use ($liveReplay) {
+                $tagIds = $liveReplay->tags->pluck('id')->all();
+
                 return LiveReplay::query()
                     ->onSale()
+                    ->with(['tags:id,name,name_zh,slug'])
                     ->where('id', '!=', $liveReplay->id)
-                    ->orderByRaw('CASE WHEN streamer_name = ? THEN 0 ELSE 1 END', [$liveReplay->streamer_name])
+                    ->when(!empty($tagIds), function ($q) use ($liveReplay, $tagIds) {
+                        $placeholders = implode(',', array_fill(0, count($tagIds), '?'));
+                        $q->orderByRaw(
+                            "CASE WHEN streamer_name = ? THEN 0 WHEN EXISTS (SELECT 1 FROM live_replay_tag WHERE live_replay_tag.live_replay_id = live_replays.id AND live_replay_tag.tag_id IN ({$placeholders})) THEN 1 ELSE 2 END",
+                            [$liveReplay->streamer_name, ...$tagIds]
+                        );
+                    }, function ($q) use ($liveReplay) {
+                        $q->orderByRaw('CASE WHEN streamer_name = ? THEN 0 ELSE 1 END', [$liveReplay->streamer_name]);
+                    })
                     ->latestRecorded()
                     ->limit(6)
                     ->get()
@@ -291,6 +342,25 @@ class LiveReplayController extends Controller
             'views_count' => (int) $replay->views_count,
             'sales_count' => (int) $replay->sales_count,
             'is_unlocked' => $isUnlocked,
+            'tags' => $this->formatTags($replay),
         ];
+    }
+
+    /**
+     * 格式化标签数组
+     *
+     * @return array<int, array{id: int, name: string, slug: string}>
+     */
+    protected function formatTags(LiveReplay $replay): array
+    {
+        if (!$replay->relationLoaded('tags')) {
+            return [];
+        }
+
+        return $replay->tags->map(fn (Tag $tag) => [
+            'id' => $tag->id,
+            'name' => $tag->name_zh ?: $tag->name,
+            'slug' => $tag->slug ?: (string) $tag->id,
+        ])->values()->all();
     }
 }

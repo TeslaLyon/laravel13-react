@@ -1,3 +1,10 @@
+export interface LiveReplayTag {
+    id: number;
+    name: string;
+    slug: string;
+    count?: number;
+}
+
 export interface LiveReplayPreviewItem {
     url: string;
     full_url?: string | null;
@@ -36,6 +43,7 @@ export interface LiveReplayListItem {
     views_count: number;
     sales_count: number;
     is_unlocked: boolean;
+    tags?: LiveReplayTag[];
 }
 
 export interface LiveReplayDetail extends LiveReplayListItem {
@@ -54,6 +62,7 @@ export interface LiveReplayFilters {
     q: string;
     platform: string;
     streamer: string;
+    tag: string;
     price: string;
     sort: string;
 }
