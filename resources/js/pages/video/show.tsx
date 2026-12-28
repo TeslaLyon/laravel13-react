@@ -433,7 +433,7 @@ export default function VideoDetailPage({ video, isSubscribed, notificationType 
                                         <SubscribeButton
                                             type="channel"
                                             id={video.channel.id}
-                                            name={video.channel.name_zh || video.channel.name}
+                                            name={video.channel.name || video.channel.name}
                                             initialIsSubscribed={subscribed}
                                             initialNotificationType={notificationType || (video.channel as any)?.notificationType || 'personalized'}
                                             onSubscriptionChange={(isSub, delta) => {
