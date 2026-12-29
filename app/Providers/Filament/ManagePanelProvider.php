@@ -39,6 +39,7 @@ class ManagePanelProvider extends PanelProvider
                 '直播录播管理',
                 '片商与演员',
                 '反馈与审核',
+                '消息与通知',
                 '财务与钱包',
                 '用户管理',
             ])

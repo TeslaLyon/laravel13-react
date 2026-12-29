@@ -14,7 +14,9 @@ export type User = {
 export type UnreadNotification = {
     id: string;
     data: {
+        system_notification_id?: number;
         category?: string;
+        level?: 'info' | 'success' | 'warning' | 'danger' | string;
         result?: 'approved' | 'rejected' | string;
         title?: string;
         message?: string;
@@ -23,14 +25,23 @@ export type UnreadNotification = {
         tissues?: string;
         payment_method?: string;
         remark?: string | null;
-        action_url?: string;
+        action_url?: string | null;
+        action_label?: string | null;
+        sender_name?: string;
     };
     created_at?: string;
+};
+
+export type NotificationItem = UnreadNotification & {
+    type?: string;
+    is_read: boolean;
+    read_at?: string | null;
 };
 
 export type Auth = {
     user: User;
     unreadNotifications?: UnreadNotification[];
+    unreadNotificationsCount?: number;
 };
 
 /* @chisel-passkeys */

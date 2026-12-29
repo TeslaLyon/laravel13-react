@@ -56,6 +56,17 @@ class HandleInertiaRequests extends Middleware
 
                     return $user;
                 },
+                'unreadNotificationsCount' => function () use ($request) {
+                    if (!$user = $request->user()) {
+                        return 0;
+                    }
+
+                    try {
+                        return (int) $user->unreadNotifications()->count();
+                    } catch (\Throwable) {
+                        return 0;
+                    }
+                },
                 'unreadNotifications' => function () use ($request) {
                     if (!$user = $request->user()) {
                         return [];
@@ -69,7 +80,7 @@ class HandleInertiaRequests extends Middleware
                             ->map(fn ($n) => [
                                 'id'         => $n->id,
                                 'data'       => $n->data,
-                                'created_at' => $n->created_at?->toDateTimeString(),
+                                'created_at' => $n->created_at?->toISOString(),
                             ])
                             ->values()
                             ->all();

@@ -230,12 +230,6 @@ Route::middleware(['auth', 'verified', 'throttle:60,1'])->group(function () {
     Route::get('/wallet/orders/{orderNo}/status', [WalletController::class, 'checkOrderStatus'])
         ->name('wallet.order.status');
 
-    // 站内异步通知已读接口
-    Route::post('/notifications/{id}/read', [NotificationController::class, 'markAsRead'])
-        ->name('notifications.read');
-    Route::post('/notifications/mark-all-read', [NotificationController::class, 'markAllAsRead'])
-        ->name('notifications.read-all');
-
     // 2. 登录用户切换勋章佩戴状态接口
     Route::post('/user/medals/{medal}/toggle-wear', [MedalController::class, 'toggleWear'])
         ->name('user.medals.toggle-wear');
@@ -254,6 +248,15 @@ Route::middleware(['auth', 'verified', 'throttle:60,1'])->group(function () {
     // 切换佩戴 / 卸下挂件接口
     Route::post('/avatar-decorations/wear', [AvatarDecorationController::class, 'wear'])
         ->name('avatar-decorations.wear');
+});
+
+// 站内通知快捷入口与全部通知中心（仅需登录，未验证邮箱也可查看系统通知）
+Route::middleware(['auth', 'throttle:60,1'])->prefix('notifications')->name('notifications.')->controller(NotificationController::class)->group(function () {
+    Route::get('/', 'index')->name('index');
+    Route::get('/latest', 'latest')->name('latest');
+    Route::post('/mark-all-read', 'markAllAsRead')->name('read-all');
+    Route::post('/{id}/read', 'markAsRead')->name('read');
+    Route::delete('/{id}', 'destroy')->name('destroy');
 });
 
 Route::get('/test-timezone', function () {
