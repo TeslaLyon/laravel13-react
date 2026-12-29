@@ -47,6 +47,7 @@ interface SubscribeResponse {
 }
 
 export default function ActorCard({ actor }: { actor: Actor }) {
+    const isMobile = useIsMobile();
     const hoverBgStyle = getCardHoverColor(actor.id);
     const [isOpen, setIsOpen] = useState(false);
     const [isFollowing, setIsFollowing] = useState(false);

@@ -52,6 +52,7 @@ const actorTags = [
 ];
 
 export default function StudioCard({ studio }: { studio: Channel & any }) {
+    const isMobile = useIsMobile();
     const hoverBgStyle = getCardHoverColor(studio.id);
     const [isOpen, setIsOpen] = useState(false);
     const [isFollowing, setIsFollowing] = useState(false);
