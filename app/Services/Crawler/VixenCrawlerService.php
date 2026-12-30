@@ -323,14 +323,18 @@ class VixenCrawlerService
             return ['status' => 'skipped', 'reason' => "命中重复演员判定，已记录至 delayed_processing_repeat_actors: {$sourceUUID}"];
         }
 
-        // 2. 幂等性预检：如果视频已完整入库（包括封面、预览和片段轮播截图）且未开启 forceImages，则跳过
+        // 2. 幂等性预检：如果视频已完整入库（包括封面、预览和片段轮播截图，且 preview / screen_img 不含源站外链）且未开启 forceImages，则跳过
         $existingVideo = Video::with('videoDetail')->where('source_uuid', $sourceUUID)->first();
+        $existingPreview = $existingVideo?->preview;
+        $existingScreenImg = $existingVideo?->videoDetail?->screen_img;
         if (
             !$forceImages
             && $existingVideo
             && !empty($existingVideo->list_img)
-            && !empty($existingVideo->preview)
-            && !empty($existingVideo->videoDetail?->screen_img)
+            && !empty($existingPreview)
+            && !empty($existingScreenImg)
+            && !$this->hasRemoteUrlInPreview($existingPreview)
+            && !$this->hasRemoteUrlInScreenImg($existingScreenImg)
         ) {
             return ['status' => 'skipped', 'reason' => '视频已存在且数据完整'];
         }
@@ -371,6 +375,8 @@ class VixenCrawlerService
         try {
             DB::transaction(function () use (
                 $channel,
+                $existingVideo,
+                $detailData,
                 $sourceUUID,
                 $videoSlug,
                 $sourceSlug,
@@ -389,31 +395,52 @@ class VixenCrawlerService
                 $femaleActors,
                 $picturesInSet
             ) {
+                $existingDetail = $existingVideo?->videoDetail;
+
+                // preview：仅保存已落盘/R2 路径；若未成功保存，新记录或原值为源站外链时写入 null，避免覆盖已有合法 R2 数据
+                $videoAttributes = [
+                    'channel_id'         => $channel->id,
+                    'name'               => $title,
+                    'slug'               => $videoSlug,
+                    'release_at'         => $releaseAt,
+                    'video_code'         => $videoCode,
+                    'is_4k'              => $is4k,
+                    'max_quality'        => $maxQuality,
+                    'sexual_orientation' => $sexualOrientation,
+                    'status'             => 1,
+                    'list_img'           => $listImg,
+                ];
+                if ($previewUrl !== '') {
+                    $videoAttributes['preview'] = $previewUrl;
+                } elseif (!$existingVideo || empty($existingVideo->preview) || $this->hasRemoteUrlInPreview($existingVideo->preview)) {
+                    $videoAttributes['preview'] = null;
+                }
+
                 $video = Video::updateOrCreate(
                     ['source_uuid' => $sourceUUID],
-                    [
-                        'channel_id'         => $channel->id,
-                        'name'               => $title,
-                        'slug'               => $videoSlug,
-                        'release_at'         => $releaseAt,
-                        'video_code'         => $videoCode,
-                        'is_4k'              => $is4k,
-                        'max_quality'        => $maxQuality,
-                        'sexual_orientation' => $sexualOrientation,
-                        'status'             => 1,
-                        'preview'            => $previewUrl ?: null,
-                        'list_img'           => $listImg,
-                    ]
+                    $videoAttributes
                 );
+
+                // screen_img：仅保存已落盘/R2 路径；若未成功保存，新记录或原值为源站外链时写入 null，避免详情页临时失败清空已有合法 R2 数据
+                $detailAttributes = [
+                    'list_img_large_meta' => null,
+                ];
+                if (!empty($screenImg)) {
+                    $detailAttributes['screen_img'] = $screenImg;
+                } elseif (!$existingDetail || empty($existingDetail->screen_img) || $this->hasRemoteUrlInScreenImg($existingDetail->screen_img)) {
+                    $detailAttributes['screen_img'] = null;
+                }
+                if (!empty($detailData)) {
+                    $detailAttributes['movie_length'] = $movieLength;
+                    $detailAttributes['description'] = $description;
+                } elseif (!$existingDetail) {
+                    $detailAttributes['movie_length'] = $movieLength;
+                    $detailAttributes['description'] = $description;
+                }
 
                 VideoDetail::updateOrCreate(
                     ['video_id' => $video->id],
-                    [
-                        'screen_img'          => $screenImg,
-                        'list_img_large_meta' => null,
-                        'movie_length'        => $movieLength,
-                        'description'         => $description,
-                    ]
+                    $detailAttributes
                 );
 
                 // 关联女演员到 actor_video
@@ -436,26 +463,39 @@ class VixenCrawlerService
 
                 // 9. 同步写真套图 Photo 记录（若远端存在 picturesInSet 写真资源）
                 if ($picturesInSet > 0) {
-                    $photo = Photo::updateOrCreate(
-                        [
-                            'channel_id' => $channel->id,
-                            'slug'       => $videoSlug,
-                        ],
-                        [
-                            'name'               => $title,
-                            'slug'               => $videoSlug,
-                            'source_uuid'        => "{$channel->slug}:photo:{$videoId}:{$sourceSlug}",
-                            'photo_code'         => $videoCode,
-                            'release_at'         => $releaseAt,
-                            'total'              => $picturesInSet,
-                            'cover_img'          => $listImg[0] ?? null,
-                            'sexual_orientation' => $sexualOrientation,
-                            'status'             => 1,
-                        ]
-                    );
+                    $photoSourceUuid = "{$channel->slug}:photo:{$videoId}:{$sourceSlug}";
+                    $photoAttributes = [
+                        'channel_id'         => $channel->id,
+                        'name'               => $title,
+                        'slug'               => $videoSlug,
+                        'source_uuid'        => $photoSourceUuid,
+                        'photo_code'         => $videoCode,
+                        'release_at'         => $releaseAt,
+                        'total'              => $picturesInSet,
+                        'cover_img'          => $listImg[0] ?? null,
+                        'sexual_orientation' => $sexualOrientation,
+                        'status'             => 1,
+                    ];
 
-                    if (!empty($actorIds)) {
-                        $photo->actors()->syncWithoutDetaching($actorIds);
+                    // 按唯一键 source_uuid（含软删记录）查找，兼容旧数据按 (channel_id, slug) 兜底
+                    $photo = Photo::withTrashed()->where('source_uuid', $photoSourceUuid)->first()
+                        ?: Photo::withTrashed()
+                            ->where('channel_id', $channel->id)
+                            ->where('slug', $videoSlug)
+                            ->first();
+
+                    if ($photo) {
+                        if (!$photo->trashed()) {
+                            $photo->update($photoAttributes);
+                            if (!empty($actorIds)) {
+                                $photo->actors()->syncWithoutDetaching($actorIds);
+                            }
+                        }
+                    } else {
+                        $photo = Photo::create($photoAttributes);
+                        if (!empty($actorIds)) {
+                            $photo->actors()->syncWithoutDetaching($actorIds);
+                        }
                     }
                 }
             });
@@ -711,6 +751,10 @@ class VixenCrawlerService
         }
 
         $screenImgs = [];
+        if (!$downloadImages) {
+            return $screenImgs;
+        }
+
         foreach ($carousel as $idx => $item) {
             // 🎯 仅抓取 sm 尺寸截图（缩略图），大图 xx 留空以节约储存空间
             $smRaw = $item['listing'][0]['webp']['src'] ?? ($item['listing'][0]['src'] ?? '');
@@ -719,19 +763,18 @@ class VixenCrawlerService
                 continue;
             }
 
-            $smUrl = $smRaw;
+            $smHash = sha1(explode('?', $smRaw)[0]);
+            $smTarget = "images/{$channelSlug}/videos/{$videoId}/screen_sm_{$idx}_{$smHash}.webp";
+            $storedSm = $this->imageStorage->downloadOptimizeAndStore($smRaw, $smTarget, true);
 
-            if ($downloadImages) {
-                $smHash = sha1(explode('?', $smRaw)[0]);
-                $smTarget = "images/{$channelSlug}/videos/{$videoId}/screen_sm_{$idx}_{$smHash}.webp";
-                $storedSm = $this->imageStorage->downloadOptimizeAndStore($smRaw, $smTarget, true);
-                if ($storedSm) {
-                    $smUrl = $storedSm['path'];
-                }
+            // 未成功保存到 R2/存储时直接跳过，绝不写入防盗链的源站链接
+            if (!$storedSm || empty($storedSm['path'])) {
+                Log::warning("Vixen screen_img 未成功保存至 R2，跳过写入源站链接 [{$channelSlug}:{$videoId} #{$idx}]");
+                continue;
             }
 
             $screenImgs[] = [
-                'url'         => $smUrl,
+                'url'         => $storedSm['path'],
                 'width'       => $item['listing'][0]['width'] ?? 0,
                 'height'      => $item['listing'][0]['height'] ?? 0,
                 'full_url'    => '',
@@ -745,6 +788,7 @@ class VixenCrawlerService
 
     /**
      * 生成前端卡片悬停多图轮播字段（preview 字段格式：3<url1,url2,url3...）
+     * 仅收录已保存到 R2/存储的相对路径，过滤掉源站外链
      */
     protected function generateMultiImagePreview(array $screenImg, array $listImg): string
     {
@@ -752,17 +796,17 @@ class VixenCrawlerService
 
         // 优先使用轮播图截图（优先使用 url/source_url，向下兼容旧字段）
         foreach ($screenImg as $item) {
-            $url = $item['url'] ?? $item['source_url'] ?? $item['default_url'] ?? $item['screen_img_default_url'] ?? '';
-            if (!empty($url)) {
+            $url = trim((string) ($item['url'] ?? $item['source_url'] ?? $item['default_url'] ?? $item['screen_img_default_url'] ?? ''));
+            if ($url !== '' && !$this->isRemoteUrl($url)) {
                 $previewUrls[] = $url;
             }
         }
 
-        // 若无截图，降级复用列表封面 WebP 图（优先取 highdpi.double）
+        // 若无截图，降级复用列表封面 WebP 图（优先取 highdpi.double，且必须是已存储路径）
         if (empty($previewUrls)) {
             foreach ($listImg as $item) {
-                $url = $item['highdpi']['double'] ?? ($item['src'] ?? '');
-                if (!empty($url)) {
+                $url = trim((string) ($item['highdpi']['double'] ?? ($item['src'] ?? '')));
+                if ($url !== '' && !$this->isRemoteUrl($url)) {
                     $previewUrls[] = $url;
                 }
             }
@@ -776,6 +820,53 @@ class VixenCrawlerService
         $sliced = array_slice($previewUrls, 0, 12);
 
         return '3<' . implode(',', $sliced);
+    }
+
+    /**
+     * 判断是否为源站外链 URL（http://、https:// 或协议相对 //）
+     */
+    protected function isRemoteUrl(string $url): bool
+    {
+        return str_starts_with($url, 'http://')
+            || str_starts_with($url, 'https://')
+            || str_starts_with($url, '//');
+    }
+
+    /**
+     * 检查 preview 字段是否包含源站外链
+     */
+    protected function hasRemoteUrlInPreview(?string $preview): bool
+    {
+        if (empty($preview)) {
+            return false;
+        }
+
+        return str_contains($preview, 'http://')
+            || str_contains($preview, 'https://')
+            || str_contains($preview, '<//')
+            || str_contains($preview, ',//');
+    }
+
+    /**
+     * 检查 screen_img 数组是否包含源站外链
+     */
+    protected function hasRemoteUrlInScreenImg(mixed $screenImg): bool
+    {
+        if (!is_array($screenImg)) {
+            return false;
+        }
+
+        foreach ($screenImg as $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            $url = trim((string) ($item['url'] ?? $item['source_url'] ?? $item['default_url'] ?? $item['screen_img_default_url'] ?? ''));
+            if ($url !== '' && $this->isRemoteUrl($url)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
