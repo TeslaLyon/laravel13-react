@@ -212,7 +212,6 @@ services:
     restart: always
     init: true
     shm_size: 1g
-    pids_limit: 512
     ulimits:
       core:
         soft: 0
@@ -240,6 +239,7 @@ services:
         limits:
           cpus: '2.0'
           memory: 5120M
+          pids: 512
         reservations:
           cpus: '0.25'
           memory: 512M
