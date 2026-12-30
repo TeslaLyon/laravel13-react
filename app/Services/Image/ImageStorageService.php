@@ -208,6 +208,10 @@ class ImageStorageService
             return $cached ?: null;
         }
 
+        if (!function_exists('exec')) {
+            return $cached = '';
+        }
+
         $candidates = [
             '/usr/local/bin/cwebp',
             '/usr/bin/cwebp',
@@ -230,6 +234,10 @@ class ImageStorageService
      */
     protected function compressWithCwebp(string $rawContent, int $quality = 80): ?string
     {
+        if (!function_exists('exec')) {
+            return null;
+        }
+
         $bin = $this->getCwebpBinary();
         if (!$bin) {
             return null;
@@ -315,6 +323,10 @@ class ImageStorageService
             return $cached ?: null;
         }
 
+        if (!function_exists('exec')) {
+            return $cached = '';
+        }
+
         $candidates = [
             '/usr/local/bin/avifenc',
             '/usr/bin/avifenc',
@@ -336,6 +348,10 @@ class ImageStorageService
      */
     protected function compressWithAvifenc(string $rawContent, int $quality = 50, ?int $maxWidth = null, int $maxSizeBytes = 0): ?string
     {
+        if (!function_exists('exec')) {
+            return null;
+        }
+
         $bin = $this->getAvifencBinary();
         if (!$bin) {
             return null;
