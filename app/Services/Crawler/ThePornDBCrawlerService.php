@@ -13,8 +13,6 @@ use Throwable;
 
 class ThePornDBCrawlerService
 {
-    protected array $readyFlareSolverrSessions = [];
-    protected array $sessionRequestCounts = [];
     public ?string $lastFetchDiagnosis = null;
 
     /** @var callable|null */
@@ -733,10 +731,7 @@ class ThePornDBCrawlerService
         }
 
         $hostKey = 'theporndb.net';
-        $sessionId = 'sess_theporndb';
-        $flaresolverrUrl = config('services.flaresolverr.url', env('FLARESOLVERR_URL', 'http://flaresolverr:8191/v1'));
-        $cleanUrl = rtrim($flaresolverrUrl, '/');
-        $endpoint = str_ends_with($cleanUrl, '/v1') ? $cleanUrl : "{$cleanUrl}/v1";
+        $flaresolverrUrl = config('services.flaresolverr.url', 'http://flaresolverr:8191/v1');
 
         // 若非强制且 Redis 中已有有效登录标识，直接复用
         if (!$force) {
@@ -759,268 +754,267 @@ class ThePornDBCrawlerService
             Redis::del("crawler:cookies_array:{$hostKey}");
         } catch (Throwable) {}
 
-        $this->ensureFlareSolverrSession($endpoint, $sessionId);
-
         $proxy = config('services.crawler.proxy');
 
-        // 步骤 1：访问 /login 获取初始 Cookie 与 XSRF-TOKEN
-        $this->log("📡 [登录] 步骤 1/3: 请求 https://theporndb.net/login 获取 CSRF 令牌与初始 Cookie...", 'line');
-        $getPayload = [
-            'cmd'        => 'request.get',
-            'url'        => 'https://theporndb.net/login',
-            'session'    => $sessionId,
-            'maxTimeout' => 60000,
-        ];
-        if (!empty($proxy)) {
-            $getPayload['proxy'] = ['url' => $proxy];
-        }
+        $sessionRun = app(FlareSolverrClient::class)->withEphemeralSession(
+            $flaresolverrUrl,
+            function (callable $send) use ($email, $password, $hostKey, $proxy): bool {
+                // 步骤 1：访问 /login 获取初始 Cookie 与 XSRF-TOKEN
+                $this->log("📡 [登录] 步骤 1/3: 请求 https://theporndb.net/login 获取 CSRF 令牌与初始 Cookie...", 'line');
+                $getPayload = [
+                    'cmd'        => 'request.get',
+                    'url'        => 'https://theporndb.net/login',
+                    'maxTimeout' => 60000,
+                ];
+                if (!empty($proxy)) {
+                    $getPayload['proxy'] = ['url' => $proxy];
+                }
 
-        $loginHtml = '';
-        $loginCookies = [];
-        $capturedUa = config('services.crawler.user_agent', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36');
-        try {
-            $response = Http::timeout(75)->post($endpoint, $getPayload);
-            $getData = $response->json() ?? [];
-            if (($getData['status'] ?? '') === 'ok') {
-                $loginHtml = $getData['solution']['response'] ?? '';
+                $loginCookies = [];
+                $capturedUa = config('services.crawler.user_agent', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36');
+
+                $step1Res = $send($getPayload, 75);
+                if (!$step1Res['ok']) {
+                    $this->log("❌ [登录] 访问登录页失败: {$step1Res['message']}", 'error');
+                    return false;
+                }
+
+                $getData = $step1Res['data'] ?? [];
                 $loginCookies = $getData['solution']['cookies'] ?? [];
                 if (!empty($getData['solution']['userAgent'])) {
                     $capturedUa = $getData['solution']['userAgent'];
                 }
-            }
-        } catch (Throwable $e) {
-            $this->log("❌ [登录] 访问登录页失败: " . $e->getMessage(), 'error');
-            return false;
-        }
 
-        // 提取 XSRF-TOKEN 与 Cookie 字典
-        $xsrfTokenHeader = '';
-        $cookieMap = [];
-        foreach ($loginCookies as $c) {
-            if (!empty($c['name']) && isset($c['value'])) {
-                $cookieMap[$c['name']] = $c['value'];
-                if ($c['name'] === 'XSRF-TOKEN') {
-                    $xsrfTokenHeader = urldecode($c['value']);
-                }
-            }
-        }
-
-        $this->log("🔑 [登录] XSRF 令牌: " . ($xsrfTokenHeader ? '已提取✅' : '未在 Cookie 中找到⚠️'), 'line');
-
-        // 步骤 2：提交认证请求
-        $this->log("🚀 [登录] 步骤 2/3: 提交登录认证 (账号: {$email})...", 'line');
-        $loginAttemptSuccessful = false;
-        $updatedCookies = $loginCookies;
-
-        // 策略 A：直接使用 HTTP 模拟 Inertia.js 客户端 POST 请求（绕过 Form 的 CSRF 限制，最符合现代 Laravel Inertia 标准）
-        $cookieHeaderPairs = [];
-        foreach ($cookieMap as $k => $v) {
-            $cookieHeaderPairs[] = "{$k}={$v}";
-        }
-        $cookieHeaderStr = implode('; ', $cookieHeaderPairs);
-
-        $inertiaHeaders = [
-            'user-agent'                => $capturedUa,
-            'cookie'                    => $cookieHeaderStr,
-            'x-xsrf-token'              => $xsrfTokenHeader,
-            'x-inertia'                 => 'true',
-            'x-requested-with'          => 'XMLHttpRequest',
-            'referer'                   => 'https://theporndb.net/login',
-            'origin'                    => 'https://theporndb.net',
-            'accept'                    => 'text/html, application/xhtml+xml',
-            'content-type'              => 'application/json',
-            'sec-ch-ua-mobile'          => '?0',
-            'sec-fetch-dest'            => 'empty',
-            'sec-fetch-mode'            => 'cors',
-            'sec-fetch-site'            => 'same-origin',
-        ];
-
-        try {
-            $req = Http::timeout(25)
-                ->withOptions(['allow_redirects' => false]) // 捕获 302 重定向与其 Set-Cookie
-                ->withHeaders($inertiaHeaders);
-
-            if (!empty($proxy)) {
-                $req = $req->withOptions(['proxy' => $proxy]);
-            }
-
-            $httpRes = $req->post('https://theporndb.net/login', [
-                'email'    => $email,
-                'password' => $password,
-                'remember' => true,
-            ]);
-
-            $status = $httpRes->status();
-            $this->log("📥 [登录] Inertia 直连认证响应码: [{$status}]", 'line');
-
-            // 提取响应中的所有 Set-Cookie 头
-            $setCookies = $httpRes->toPsrResponse()->getHeader('Set-Cookie');
-            $newCookieMap = [];
-            foreach ($setCookies as $sc) {
-                $parts = explode(';', $sc);
-                $main = trim($parts[0] ?? '');
-                if (!empty($main) && str_contains($main, '=')) {
-                    [$cName, $cVal] = explode('=', $main, 2);
-                    $newCookieMap[$cName] = $cVal;
-                    $cookieMap[$cName] = $cVal;
-                }
-            }
-
-            // 若响应是 302（登录重定向），或者 Set-Cookie 包含了 remember_web 或 session
-            if ($status === 302 || $status === 200 || !empty($newCookieMap)) {
-                $hasRemember = false;
-                foreach ($newCookieMap as $k => $v) {
-                    if (str_starts_with($k, 'remember_web_')) {
-                        $hasRemember = true;
-                        break;
-                    }
-                }
-                if ($hasRemember || isset($newCookieMap['theporndb_session']) || $status === 302) {
-                    $loginAttemptSuccessful = true;
-                    $this->log("🎉 [登录] Inertia 直连认证通过 (Set-Cookie 捕获成功)！", 'info');
-                    // 更新 $updatedCookies 数组供 FlareSolverr 注入
-                    $updatedCookies = [];
-                    foreach ($cookieMap as $k => $v) {
-                        $updatedCookies[] = [
-                            'name'   => $k,
-                            'value'  => $v,
-                            'domain' => '.theporndb.net',
-                            'path'   => '/',
-                        ];
-                    }
-                }
-            } elseif ($status === 422) {
-                $errors = $httpRes->json('props.errors') ?? $httpRes->json('errors') ?? [];
-                $this->log("❌ [登录] 账号验证失败 (422): " . json_encode($errors, JSON_UNESCAPED_UNICODE), 'error');
-                return false;
-            }
-        } catch (Throwable $e) {
-            $this->log("⚠️  [登录] Inertia 直连尝试异常: " . $e->getMessage() . "，切换至 FlareSolverr 模式...", 'warn');
-        }
-
-        // 策略 B：若策略 A 未成功，通过 FlareSolverr 提交 POST（切忌带 _token，携带 X-XSRF-TOKEN 请求头）
-        if (!$loginAttemptSuccessful) {
-            $this->log("🔄 [登录] 尝试通过 FlareSolverr 提交 POST 任务...", 'line');
-            $postPayload = [
-                'cmd'        => 'request.post',
-                'url'        => 'https://theporndb.net/login',
-                'session'    => $sessionId,
-                'postData'   => http_build_query([
-                    'email'    => $email,
-                    'password' => $password,
-                    'remember' => 'true',
-                ]),
-                'headers'    => [
-                    'X-XSRF-TOKEN'     => $xsrfTokenHeader,
-                    'X-Inertia'        => 'true',
-                    'X-Requested-With' => 'XMLHttpRequest',
-                    'Referer'          => 'https://theporndb.net/login',
-                ],
-                'maxTimeout' => 60000,
-            ];
-            if (!empty($proxy)) {
-                $postPayload['proxy'] = ['url' => $proxy];
-            }
-
-            try {
-                $postResponse = Http::timeout(75)->post($endpoint, $postPayload);
-                $postData = $postResponse->json() ?? [];
-                if (($postData['status'] ?? '') === 'ok') {
-                    $cookies = $postData['solution']['cookies'] ?? [];
-                    if (!empty($cookies)) {
-                        $updatedCookies = $cookies;
-                    }
-                }
-            } catch (Throwable $e) {
-                $this->log("⚠️  [登录] FlareSolverr POST 异常: " . $e->getMessage(), 'warn');
-            }
-        }
-
-        // 步骤 3：验证登录会话有效性（访问 /sites/vixen 检查 auth 数据与片单数据）
-        $this->log("🔍 [登录] 步骤 3/3: 探测受保护页面验证登录状态...", 'line');
-        $verifyPayload = [
-            'cmd'        => 'request.get',
-            'url'        => 'https://theporndb.net/sites/vixen',
-            'session'    => $sessionId,
-            'cookies'    => $updatedCookies,
-            'maxTimeout' => 45000,
-        ];
-        if (!empty($proxy)) {
-            $verifyPayload['proxy'] = ['url' => $proxy];
-        }
-
-        try {
-            $probeRes = Http::timeout(50)->post($endpoint, $verifyPayload);
-            $probeData = $probeRes->json() ?? [];
-            $probeHtml = $probeData['solution']['response'] ?? '';
-            $finalCookies = $probeData['solution']['cookies'] ?? $updatedCookies;
-            $probeInertia = $this->extractInertiaData($probeHtml);
-
-            $isLoggedIn = false;
-            $authName = '';
-            $authEmail = '';
-
-            if ($probeInertia) {
-                $authEmail = $probeInertia['props']['auth']['email'] ?? null;
-                $authName = $probeInertia['props']['auth']['name'] ?? '';
-                $component = $probeInertia['component'] ?? '';
-
-                if (!empty($authEmail)) {
-                    $isLoggedIn = true;
-                } elseif (!empty($probeInertia['props']['scenes'])) {
-                    $isLoggedIn = true;
-                } elseif ($component !== 'Auth/Login') {
-                    $isLoggedIn = true;
-                }
-            }
-
-            // 如果还是没命中，再检查返回的 Cookies 中是否有 remember_web_ 开头的 cookie
-            if (!$isLoggedIn) {
-                foreach ($finalCookies as $c) {
-                    if (str_starts_with($c['name'] ?? '', 'remember_web_')) {
-                        $isLoggedIn = true;
-                        break;
-                    }
-                }
-            }
-
-            if ($isLoggedIn) {
-                $cookiePairs = [];
-                foreach ($finalCookies as $c) {
+                // 提取 XSRF-TOKEN 与 Cookie 字典
+                $xsrfTokenHeader = '';
+                $cookieMap = [];
+                foreach ($loginCookies as $c) {
                     if (!empty($c['name']) && isset($c['value'])) {
-                        $cookiePairs[] = "{$c['name']}={$c['value']}";
-                        if ($c['name'] === 'cf_clearance') {
-                            try {
-                                Redis::setex("crawler:cf_clearance:{$hostKey}", 7200, $c['value']);
-                            } catch (Throwable) {}
+                        $cookieMap[$c['name']] = $c['value'];
+                        if ($c['name'] === 'XSRF-TOKEN') {
+                            $xsrfTokenHeader = urldecode($c['value']);
                         }
                     }
                 }
 
-                $cookieStr = implode('; ', $cookiePairs);
-                $ttl = 2592000; // 30 天持久化保存
+                $this->log("🔑 [登录] XSRF 令牌: " . ($xsrfTokenHeader ? '已提取✅' : '未在 Cookie 中找到⚠️'), 'line');
+
+                // 步骤 2：提交认证请求
+                $this->log("🚀 [登录] 步骤 2/3: 提交登录认证 (账号: {$email})...", 'line');
+                $loginAttemptSuccessful = false;
+                $updatedCookies = $loginCookies;
+
+                // 策略 A：直接使用 HTTP 模拟 Inertia.js 客户端 POST 请求
+                $cookieHeaderPairs = [];
+                foreach ($cookieMap as $k => $v) {
+                    $cookieHeaderPairs[] = "{$k}={$v}";
+                }
+                $cookieHeaderStr = implode('; ', $cookieHeaderPairs);
+
+                $inertiaHeaders = [
+                    'user-agent'                => $capturedUa,
+                    'cookie'                    => $cookieHeaderStr,
+                    'x-xsrf-token'              => $xsrfTokenHeader,
+                    'x-inertia'                 => 'true',
+                    'x-requested-with'          => 'XMLHttpRequest',
+                    'referer'                   => 'https://theporndb.net/login',
+                    'origin'                    => 'https://theporndb.net',
+                    'accept'                    => 'text/html, application/xhtml+xml',
+                    'content-type'              => 'application/json',
+                    'sec-ch-ua-mobile'          => '?0',
+                    'sec-fetch-dest'            => 'empty',
+                    'sec-fetch-mode'            => 'cors',
+                    'sec-fetch-site'            => 'same-origin',
+                ];
 
                 try {
-                    Redis::setex("crawler:cookie_str:{$hostKey}", $ttl, $cookieStr);
-                    Redis::setex("crawler:cookies_array:{$hostKey}", $ttl, json_encode($finalCookies));
-                    Redis::setex("crawler:tpdb_authenticated", $ttl, '1');
-                    Redis::setex("crawler:tpdb_auth_user", $ttl, $authEmail ?: $email);
-                    if (!empty($probeData['solution']['userAgent'])) {
-                        Redis::setex('crawler:user_agent', $ttl, $probeData['solution']['userAgent']);
+                    $req = Http::timeout(25)
+                        ->withOptions(['allow_redirects' => false])
+                        ->withHeaders($inertiaHeaders);
+
+                    if (!empty($proxy)) {
+                        $req = $req->withOptions(['proxy' => $proxy]);
                     }
-                } catch (Throwable) {}
 
-                $userNameText = $authName ? " [用户: {$authName}]" : "";
-                $this->log("🎉 [登录] ThePornDB 登录成功！账号: {$email}{$userNameText}，会话凭证已持久化缓存至 Redis (有效期 30 天)", 'info');
-                return true;
-            }
+                    $httpRes = $req->post('https://theporndb.net/login', [
+                        'email'    => $email,
+                        'password' => $password,
+                        'remember' => true,
+                    ]);
 
-            $this->log("❌ [登录] 验证失败：受保护页面仍重定向至登录页或未找到用户认证标识", 'error');
-            return false;
-        } catch (Throwable $e) {
-            $this->log("❌ [登录] 登录验证过程异常: " . $e->getMessage(), 'error');
+                    $status = $httpRes->status();
+                    $this->log("📥 [登录] Inertia 直连认证响应码: [{$status}]", 'line');
+
+                    $setCookies = $httpRes->toPsrResponse()->getHeader('Set-Cookie');
+                    $newCookieMap = [];
+                    foreach ($setCookies as $sc) {
+                        $parts = explode(';', $sc);
+                        $main = trim($parts[0] ?? '');
+                        if (!empty($main) && str_contains($main, '=')) {
+                            [$cName, $cVal] = explode('=', $main, 2);
+                            $newCookieMap[$cName] = $cVal;
+                            $cookieMap[$cName] = $cVal;
+                        }
+                    }
+
+                    if ($status === 302 || $status === 200 || !empty($newCookieMap)) {
+                        $hasRemember = false;
+                        foreach ($newCookieMap as $k => $v) {
+                            if (str_starts_with($k, 'remember_web_')) {
+                                $hasRemember = true;
+                                break;
+                            }
+                        }
+                        if ($hasRemember || isset($newCookieMap['theporndb_session']) || $status === 302) {
+                            $loginAttemptSuccessful = true;
+                            $this->log("🎉 [登录] Inertia 直连认证通过 (Set-Cookie 捕获成功)！", 'info');
+                            $updatedCookies = [];
+                            foreach ($cookieMap as $k => $v) {
+                                $updatedCookies[] = [
+                                    'name'   => $k,
+                                    'value'  => $v,
+                                    'domain' => '.theporndb.net',
+                                    'path'   => '/',
+                                ];
+                            }
+                        }
+                    } elseif ($status === 422) {
+                        $errors = $httpRes->json('props.errors') ?? $httpRes->json('errors') ?? [];
+                        $this->log("❌ [登录] 账号验证失败 (422): " . json_encode($errors, JSON_UNESCAPED_UNICODE), 'error');
+                        return false;
+                    }
+                } catch (Throwable $e) {
+                    $this->log("⚠️  [登录] Inertia 直连尝试异常: " . $e->getMessage() . "，切换至 FlareSolverr 模式...", 'warn');
+                }
+
+                // 策略 B：若策略 A 未成功，通过同一临时会话提交 POST
+                if (!$loginAttemptSuccessful) {
+                    $this->log("🔄 [登录] 尝试通过 FlareSolverr 提交 POST 任务...", 'line');
+                    $postPayload = [
+                        'cmd'        => 'request.post',
+                        'url'        => 'https://theporndb.net/login',
+                        'postData'   => http_build_query([
+                            'email'    => $email,
+                            'password' => $password,
+                            'remember' => 'true',
+                        ]),
+                        'headers'    => [
+                            'X-XSRF-TOKEN'     => $xsrfTokenHeader,
+                            'X-Inertia'        => 'true',
+                            'X-Requested-With' => 'XMLHttpRequest',
+                            'Referer'          => 'https://theporndb.net/login',
+                        ],
+                        'maxTimeout' => 60000,
+                    ];
+                    if (!empty($proxy)) {
+                        $postPayload['proxy'] = ['url' => $proxy];
+                    }
+
+                    $step2Res = $send($postPayload, 75);
+                    if (!$step2Res['ok']) {
+                        $this->log("⚠️  [登录] FlareSolverr POST 失败，中止后续步骤: {$step2Res['message']}", 'warn');
+                        return false;
+                    }
+
+                    $cookies = $step2Res['data']['solution']['cookies'] ?? [];
+                    if (!empty($cookies)) {
+                        $updatedCookies = $cookies;
+                    }
+                }
+
+                // 步骤 3：验证登录会话有效性
+                $this->log("🔍 [登录] 步骤 3/3: 探测受保护页面验证登录状态...", 'line');
+                $verifyPayload = [
+                    'cmd'        => 'request.get',
+                    'url'        => 'https://theporndb.net/sites/vixen',
+                    'cookies'    => $updatedCookies,
+                    'maxTimeout' => 45000,
+                ];
+                if (!empty($proxy)) {
+                    $verifyPayload['proxy'] = ['url' => $proxy];
+                }
+
+                $probeRes = $send($verifyPayload, 50);
+                if (!$probeRes['ok']) {
+                    $this->log("❌ [登录] 登录验证请求失败: {$probeRes['message']}", 'error');
+                    return false;
+                }
+
+                $probeData = $probeRes['data'] ?? [];
+                $probeHtml = $probeData['solution']['response'] ?? '';
+                $finalCookies = $probeData['solution']['cookies'] ?? $updatedCookies;
+                $probeInertia = $this->extractInertiaData($probeHtml);
+
+                $isLoggedIn = false;
+                $authName = '';
+                $authEmail = '';
+
+                if ($probeInertia) {
+                    $authEmail = $probeInertia['props']['auth']['email'] ?? null;
+                    $authName = $probeInertia['props']['auth']['name'] ?? '';
+                    $component = $probeInertia['component'] ?? '';
+
+                    if (!empty($authEmail)) {
+                        $isLoggedIn = true;
+                    } elseif (!empty($probeInertia['props']['scenes'])) {
+                        $isLoggedIn = true;
+                    } elseif ($component !== 'Auth/Login') {
+                        $isLoggedIn = true;
+                    }
+                }
+
+                if (!$isLoggedIn) {
+                    foreach ($finalCookies as $c) {
+                        if (str_starts_with($c['name'] ?? '', 'remember_web_')) {
+                            $isLoggedIn = true;
+                            break;
+                        }
+                    }
+                }
+
+                if ($isLoggedIn) {
+                    $cookiePairs = [];
+                    foreach ($finalCookies as $c) {
+                        if (!empty($c['name']) && isset($c['value'])) {
+                            $cookiePairs[] = "{$c['name']}={$c['value']}";
+                            if ($c['name'] === 'cf_clearance') {
+                                try {
+                                    Redis::setex("crawler:cf_clearance:{$hostKey}", 7200, $c['value']);
+                                } catch (Throwable) {}
+                            }
+                        }
+                    }
+
+                    $cookieStr = implode('; ', $cookiePairs);
+                    $ttl = 2592000;
+
+                    try {
+                        Redis::setex("crawler:cookie_str:{$hostKey}", $ttl, $cookieStr);
+                        Redis::setex("crawler:cookies_array:{$hostKey}", $ttl, json_encode($finalCookies));
+                        Redis::setex("crawler:tpdb_authenticated", $ttl, '1');
+                        Redis::setex("crawler:tpdb_auth_user", $ttl, $authEmail ?: $email);
+                        if (!empty($probeData['solution']['userAgent'])) {
+                            Redis::setex('crawler:user_agent', $ttl, $probeData['solution']['userAgent']);
+                        }
+                    } catch (Throwable) {}
+
+                    $userNameText = $authName ? " [用户: {$authName}]" : "";
+                    $this->log("🎉 [登录] ThePornDB 登录成功！账号: {$email}{$userNameText}，会话凭证已持久化缓存至 Redis (有效期 30 天)", 'info');
+                    return true;
+                }
+
+                $this->log("❌ [登录] 验证失败：受保护页面仍重定向至登录页或未找到用户认证标识", 'error');
+                return false;
+            },
+            $proxy
+        );
+
+        if (!$sessionRun['ok']) {
+            $this->log("❌ [登录] FlareSolverr 不可用或已跳过: {$sessionRun['message']}", 'error');
             return false;
         }
+
+        return (bool) $sessionRun['result'];
     }
 
     /**
@@ -1174,191 +1168,100 @@ class ThePornDBCrawlerService
     }
 
     /**
-     * 通过 FlareSolverr 求解 Cloudflare 5秒盾并缓存 Cookie
+     * 通过 FlareSolverr 无状态单次求解 Cloudflare 5秒盾并缓存 Cookie
+     * （经 FlareSolverrClient 全局串行锁、退避与熔断保护，禁止异常重试风暴）
      */
     protected function fetchViaFlareSolverr(string $flaresolverrUrl, string $url, array $params = []): string
     {
+        if (!empty($params)) {
+            $url .= (str_contains($url, '?') ? '&' : '?') . http_build_query($params);
+        }
+
+        $hostKey = 'theporndb.net';
+        $client = app(FlareSolverrClient::class);
+        $endpoint = $client->normalizeEndpoint($flaresolverrUrl);
+
+        $this->log("🤖 [FlareSolverr] 准备无状态调用接口: {$endpoint}", 'line');
+        $this->log("⏳ [FlareSolverr] 提交无状态 request.get 任务，等待浏览器穿透 Cloudflare (最多60s)...", 'comment');
+
+        $postData = [
+            'cmd'        => 'request.get',
+            'url'        => $url,
+            'maxTimeout' => 60000,
+        ];
+
+        // 注入已缓存的 cookies 数组，保持登录态
         try {
-            if (!empty($params)) {
-                $url .= (str_contains($url, '?') ? '&' : '?') . http_build_query($params);
-            }
-
-            $hostKey = 'theporndb.net';
-            $sessionId = 'sess_theporndb';
-
-            $cleanUrl = rtrim($flaresolverrUrl, '/');
-            $endpoint = str_ends_with($cleanUrl, '/v1') ? $cleanUrl : "{$cleanUrl}/v1";
-
-            $this->log("🤖 [FlareSolverr] 准备调用接口: {$endpoint}", 'line');
-            $this->ensureFlareSolverrSession($endpoint, $sessionId);
-
-            // 防 Chromium 标签页内存泄露：超过 15 次重置会话
-            $this->sessionRequestCounts[$sessionId] = ($this->sessionRequestCounts[$sessionId] ?? 0) + 1;
-            if ($this->sessionRequestCounts[$sessionId] > 15) {
-                $this->log("🔄 [FlareSolverr] 会话已连续请求 15 次，重置会话以释放 Chromium 内存...", 'line');
-                $this->destroyFlareSolverrSession($endpoint, $sessionId);
-                $this->ensureFlareSolverrSession($endpoint, $sessionId);
-                $this->sessionRequestCounts[$sessionId] = 1;
-            }
-
-            $startTime = microtime(true);
-            $this->log("⏳ [FlareSolverr] 提交 request.get 任务 [会话: {$sessionId}]，等待浏览器穿透 Cloudflare (最多60s)...", 'comment');
-
-            $postData = [
-                'cmd'        => 'request.get',
-                'url'        => $url,
-                'session'    => $sessionId,
-                'maxTimeout' => 60000,
-            ];
-
-            // 注入已缓存的 cookies 数组，防止会话重建后丢登录态
-            try {
-                $cachedCookiesRaw = Redis::get("crawler:cookies_array:{$hostKey}");
-                if (!empty($cachedCookiesRaw)) {
-                    $cachedCookies = json_decode($cachedCookiesRaw, true);
-                    if (!empty($cachedCookies) && is_array($cachedCookies)) {
-                        $postData['cookies'] = $cachedCookies;
-                    }
+            $cachedCookiesRaw = Redis::get("crawler:cookies_array:{$hostKey}");
+            if (!empty($cachedCookiesRaw)) {
+                $cachedCookies = json_decode($cachedCookiesRaw, true);
+                if (!empty($cachedCookies) && is_array($cachedCookies)) {
+                    $postData['cookies'] = $cachedCookies;
                 }
-            } catch (Throwable) {}
+            }
+        } catch (Throwable) {}
 
-            $proxy = config('services.crawler.proxy');
-            if (!empty($proxy)) {
-                $postData['proxy'] = ['url' => $proxy];
+        $proxy = config('services.crawler.proxy');
+        if (!empty($proxy)) {
+            $postData['proxy'] = ['url' => $proxy];
+        }
+
+        $fsRes = $client->request($flaresolverrUrl, $postData, 75);
+        $data = $fsRes['data'] ?? [];
+        $elapsed = $fsRes['elapsed'];
+
+        if ($fsRes['ok'] && !empty($data['solution']['response'])) {
+            $respHtml = $data['solution']['response'];
+            $this->log("🎉 [FlareSolverr] 穿透成功！耗时: {$elapsed}s，响应 HTML: " . strlen($respHtml) . " 字节", 'info');
+
+            if ($this->isCloudflareBlocked(200, $respHtml)) {
+                $this->log("⚠️  [FlareSolverr] 警告：FlareSolverr 返回的 HTML 仍包含 Cloudflare 质询内容（未完全通过），页面可能需要人工验证！", 'warn');
             }
 
-            $response = Http::timeout(75)->post($endpoint, $postData);
-            $data = $response->json() ?? [];
-
-            // 异常重试
-            $status = $data['status'] ?? '';
-            $errMsg = strtolower($data['message'] ?? '');
-            $needsRecreate = ($status === 'error' || $response->serverError()) && (
-                str_contains($errMsg, 'session') ||
-                str_contains($errMsg, 'tab crashed') ||
-                str_contains($errMsg, 'chromedriver') ||
-                str_contains($errMsg, 'timeout')
-            );
-
-            if ($needsRecreate) {
-                $this->log("⚠️  [FlareSolverr] 会话异常 ({$errMsg})，重新建立会话并重试...", 'warn');
-                $this->destroyFlareSolverrSession($endpoint, $sessionId);
-                $this->ensureFlareSolverrSession($endpoint, $sessionId);
-
-                $response = Http::timeout(75)->post($endpoint, $postData);
-                $data = $response->json() ?? [];
+            if (!empty($data['solution']['userAgent'])) {
+                $this->log("👤 [FlareSolverr] 捕获浏览器 User-Agent: " . substr($data['solution']['userAgent'], 0, 45) . "...", 'line');
+                try {
+                    Redis::setex('crawler:user_agent', 86400, $data['solution']['userAgent']);
+                } catch (Throwable) {}
             }
 
-            $elapsed = round(microtime(true) - $startTime, 2);
-
-            if (($data['status'] ?? '') === 'ok' && !empty($data['solution']['response'])) {
-                $respHtml = $data['solution']['response'];
-                $this->log("🎉 [FlareSolverr] 穿透成功！耗时: {$elapsed}s，响应 HTML: " . strlen($respHtml) . " 字节", 'info');
-
-                // 检查返回内容是否依然停留在 5 秒盾页面
-                if ($this->isCloudflareBlocked(200, $respHtml)) {
-                    $this->log("⚠️  [FlareSolverr] 警告：FlareSolverr 返回的 HTML 仍包含 Cloudflare 质询内容（未完全通过），页面可能需要人工验证！", 'warn');
-                }
-
-                // 缓存真实 UA
-                if (!empty($data['solution']['userAgent'])) {
-                    $this->log("👤 [FlareSolverr] 捕获浏览器 User-Agent: " . substr($data['solution']['userAgent'], 0, 45) . "...", 'line');
-                    try {
-                        Redis::setex('crawler:user_agent', 86400, $data['solution']['userAgent']);
-                    } catch (Throwable) {}
-                }
-
-                // 提取并缓存 Cookie
-                if (!empty($data['solution']['cookies'])) {
-                    $cookiePairs = [];
-                    $gotCfClearance = false;
-                    foreach ($data['solution']['cookies'] as $c) {
-                        if (!empty($c['name']) && isset($c['value'])) {
-                            $cookiePairs[] = "{$c['name']}={$c['value']}";
-                            if ($c['name'] === 'cf_clearance') {
-                                $gotCfClearance = true;
-                                try {
-                                    Redis::setex("crawler:cf_clearance:{$hostKey}", 7200, $c['value']);
-                                } catch (Throwable) {}
-                            }
+            if (!empty($data['solution']['cookies'])) {
+                $cookiePairs = [];
+                $gotCfClearance = false;
+                foreach ($data['solution']['cookies'] as $c) {
+                    if (!empty($c['name']) && isset($c['value'])) {
+                        $cookiePairs[] = "{$c['name']}={$c['value']}";
+                        if ($c['name'] === 'cf_clearance') {
+                            $gotCfClearance = true;
+                            try {
+                                Redis::setex("crawler:cf_clearance:{$hostKey}", 7200, $c['value']);
+                            } catch (Throwable) {}
                         }
                     }
-                    $this->log("🍪 [FlareSolverr] 获取到 Cookies: " . count($cookiePairs) . " 个, cf_clearance: " . ($gotCfClearance ? '已获取✅' : '未找到❌'), 'line');
-
-                    if (!empty($cookiePairs)) {
-                        try {
-                            $ttl = Redis::get('crawler:tpdb_authenticated') ? 2592000 : 7200;
-                            Redis::setex("crawler:cookie_str:{$hostKey}", $ttl, implode('; ', $cookiePairs));
-                            Redis::setex("crawler:cookies_array:{$hostKey}", $ttl, json_encode($data['solution']['cookies']));
-                        } catch (Throwable) {}
-                    }
                 }
+                $this->log("🍪 [FlareSolverr] 获取到 Cookies: " . count($cookiePairs) . " 个, cf_clearance: " . ($gotCfClearance ? '已获取✅' : '未找到❌'), 'line');
 
-                return $respHtml;
-            }
-
-            $errOutput = $data['message'] ?? $response->body();
-            $this->log("❌ [FlareSolverr] 求解失败 (耗时 {$elapsed}s): {$errOutput}", 'error');
-            $this->lastFetchDiagnosis = "FlareSolverr 求解失败: {$errOutput}";
-            $this->destroyFlareSolverrSession($endpoint, $sessionId);
-            return '';
-        } catch (Throwable $e) {
-            $this->log("❌ [FlareSolverr] 请求过程抛出异常: " . $e->getMessage(), 'error');
-            $this->lastFetchDiagnosis = "FlareSolverr 异常: " . $e->getMessage();
-            $this->destroyFlareSolverrSession($endpoint, $sessionId);
-            return '';
-        }
-    }
-
-    /**
-     * 确保 FlareSolverr 会话存活
-     */
-    protected function ensureFlareSolverrSession(string $endpoint, string $sessionId): void
-    {
-        if (isset($this->readyFlareSolverrSessions[$sessionId])) {
-            return;
-        }
-
-        try {
-            $this->log("📡 [FlareSolverr] 检查/创建会话 [{$sessionId}]...", 'line');
-            $postData = [
-                'cmd'     => 'sessions.create',
-                'session' => $sessionId,
-            ];
-            $proxy = config('services.crawler.proxy');
-            if (!empty($proxy)) {
-                $postData['proxy'] = ['url' => $proxy];
-            }
-
-            $response = Http::timeout(30)->post($endpoint, $postData);
-            if ($response->successful()) {
-                $data = $response->json();
-                if (($data['status'] ?? '') === 'ok' || str_contains($data['message'] ?? '', 'already exists')) {
-                    $this->readyFlareSolverrSessions[$sessionId] = true;
-                    $this->log("✅ [FlareSolverr] 会话 [{$sessionId}] 准备完毕", 'line');
-                    return;
+                if (!empty($cookiePairs)) {
+                    try {
+                        $ttl = Redis::get('crawler:tpdb_authenticated') ? 2592000 : 7200;
+                        Redis::setex("crawler:cookie_str:{$hostKey}", $ttl, implode('; ', $cookiePairs));
+                        Redis::setex("crawler:cookies_array:{$hostKey}", $ttl, json_encode($data['solution']['cookies']));
+                    } catch (Throwable) {}
                 }
             }
-            $this->log("⚠️  [FlareSolverr] 会话创建返回非成功状态: " . $response->body(), 'warn');
-        } catch (Throwable $e) {
-            $this->log("❌ [FlareSolverr] 连接 FlareSolverr 失败: " . $e->getMessage() . " (请检查 FLARESOLVERR_URL 是否可通)", 'error');
+
+            return $respHtml;
         }
-    }
 
-    /**
-     * 销毁指定 FlareSolverr 会话
-     */
-    protected function destroyFlareSolverrSession(string $endpoint, string $sessionId): void
-    {
-        unset($this->readyFlareSolverrSessions[$sessionId]);
-        $this->sessionRequestCounts[$sessionId] = 0;
+        if (!empty($fsRes['circuit_open']) || !empty($fsRes['backoff']) || !empty($fsRes['lock_timeout'])) {
+            $this->log("⏭️ [FlareSolverr] 已跳过: {$fsRes['message']}", 'warn');
+            $this->lastFetchDiagnosis = $fsRes['message'];
+        } else {
+            $this->log("❌ [FlareSolverr] 求解失败 (耗时 {$elapsed}s): {$fsRes['message']}", 'error');
+            $this->lastFetchDiagnosis = "FlareSolverr 求解失败: {$fsRes['message']}";
+        }
 
-        try {
-            Http::timeout(10)->post($endpoint, [
-                'cmd'     => 'sessions.destroy',
-                'session' => $sessionId,
-            ]);
-        } catch (Throwable) {}
+        return '';
     }
 }
 

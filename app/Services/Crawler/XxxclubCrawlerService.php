@@ -724,16 +724,6 @@ class XxxclubCrawlerService
     }
 
     /**
-     * 已就绪的 FlareSolverr 会话列表
-     */
-    protected array $readyFlareSolverrSessions = [];
-
-    /**
-     * 各会话累计请求计数（防内存泄漏）
-     */
-    protected array $sessionRequestCounts = [];
-
-    /**
      * 发送网络请求获取 xxxclub 搜索结果页面 HTML
      * 支持 FlareSolverr 自动绕过 Cloudflare 5秒盾与 Cookie 会话秒级复用
      */
@@ -897,200 +887,102 @@ class XxxclubCrawlerService
     }
 
     /**
-     * 通过 FlareSolverr 穿透 Cloudflare 获取网页并缓存 Cookies
+     * 通过 FlareSolverr 无状态单次穿透 Cloudflare 获取网页并缓存 Cookies
+     * （经 FlareSolverrClient 全局串行锁、退避与熔断保护，禁止异常重试风暴）
      */
     protected function fetchViaFlareSolverr(string $flaresolverrUrl, string $url, ?string $proxy = null): array
     {
         $host = parse_url($url, PHP_URL_HOST) ?: 'xxxclub.to';
         $hostKey = strtolower(preg_replace('/^www\./i', '', $host));
-        $sessionId = 'sess_' . preg_replace('/[^a-zA-Z0-9_]/', '_', $hostKey);
 
-        $cleanUrl = rtrim($flaresolverrUrl, '/');
-        $endpoint = str_ends_with($cleanUrl, '/v1') ? $cleanUrl : "{$cleanUrl}/v1";
+        $postData = [
+            'cmd'        => 'request.get',
+            'url'        => $url,
+            'maxTimeout' => 60000,
+        ];
 
-        try {
-            // 确保会话存在
-            $this->ensureFlareSolverrSession($endpoint, $sessionId, $proxy);
+        if (!empty($proxy)) {
+            $postData['proxy'] = ['url' => $proxy];
+        }
 
-            // 防内存泄漏：超过 15 次请求主动重置会话
-            $this->sessionRequestCounts[$sessionId] = ($this->sessionRequestCounts[$sessionId] ?? 0) + 1;
-            if ($this->sessionRequestCounts[$sessionId] > 15) {
-                Log::info("FlareSolverr 会话 [{$sessionId}] 连续请求已达 15 次，重置会话释放 Chromium 内存...");
-                $this->destroyFlareSolverrSession($endpoint, $sessionId);
-                $this->ensureFlareSolverrSession($endpoint, $sessionId, $proxy);
-                $this->sessionRequestCounts[$sessionId] = 1;
-            }
+        $client = app(FlareSolverrClient::class);
+        $fsRes = $client->request($flaresolverrUrl, $postData, 75);
+        $data = $fsRes['data'] ?? [];
 
-            $postData = [
-                'cmd'        => 'request.get',
-                'url'        => $url,
-                'session'    => $sessionId,
-                'maxTimeout' => 60000,
-            ];
+        if ($fsRes['ok'] && !empty($data['solution']['response'])) {
+            $html = $data['solution']['response'];
+            $solutionStatus = (int) ($data['solution']['status'] ?? 200);
+            $isRateLimited = ($solutionStatus === 429) ||
+                str_contains($html, '1015') ||
+                str_contains(strtolower($html), 'rate limit') ||
+                str_contains(strtolower($html), 'too many requests');
 
-            if (!empty($proxy)) {
-                $postData['proxy'] = ['url' => $proxy];
-            }
-
-            $startTime = microtime(true);
-            $response = Http::timeout(75)->post($endpoint, $postData);
-            $data = $response->json() ?? [];
-
-            // 容错处理：若 session 失效、浏览器标签崩溃(tab crashed)等，清理后尝试重建并重试
-            $status = $data['status'] ?? '';
-            $errMsg = strtolower($data['message'] ?? '');
-            $needsRecreate = ($status === 'error' || $response->serverError()) && (
-                str_contains($errMsg, 'session') ||
-                str_contains($errMsg, 'tab crashed') ||
-                str_contains($errMsg, 'chromedriver')
-            );
-
-            if ($needsRecreate) {
-                Log::warning("FlareSolverr 会话 [{$sessionId}] 异常 (" . ($data['message'] ?? $response->body()) . ")，正在重建重试...");
-                $this->destroyFlareSolverrSession($endpoint, $sessionId);
-                $this->ensureFlareSolverrSession($endpoint, $sessionId, $proxy);
-
-                $response = Http::timeout(75)->post($endpoint, $postData);
-                $data = $response->json() ?? [];
-            }
-
-            if (($data['status'] ?? '') === 'ok' && !empty($data['solution']['response'])) {
-                $html = $data['solution']['response'];
-                $solutionStatus = (int) ($data['solution']['status'] ?? 200);
-                $isRateLimited = ($solutionStatus === 429) ||
-                    str_contains($html, '1015') ||
-                    str_contains(strtolower($html), 'rate limit') ||
-                    str_contains(strtolower($html), 'too many requests');
-
-                if ($isRateLimited) {
-                    Log::warning("⚠️ FlareSolverr 页面返回目标站限流拦截 (HTTP {$solutionStatus} / Error 1015 / Rate Limited) [{$url}]");
-                    return [
-                        'success'          => false,
-                        'status_code'      => $solutionStatus ?: 429,
-                        'url'              => $url,
-                        'is_cf'            => true,
-                        'is_rate_limited'  => true,
-                        'via_flaresolverr' => true,
-                        'message'          => "目标站频率限制拦截 (HTTP {$solutionStatus} / Rate Limited)",
-                        'html'             => $html,
-                    ];
-                }
-
-                $elapsed = round(microtime(true) - $startTime, 2);
-                Log::info("🎉 FlareSolverr 成功穿透 Cloudflare [{$hostKey} | 耗时 {$elapsed}s]！");
-
-                // 缓存配套的 User-Agent
-                if (!empty($data['solution']['userAgent'])) {
-                    $this->cacheUserAgent($data['solution']['userAgent']);
-                }
-
-                // 缓存提取出的 Cookies（含 cf_clearance）
-                if (!empty($data['solution']['cookies'])) {
-                    $this->cacheCookies($hostKey, $data['solution']['cookies']);
-                }
-
+            if ($isRateLimited) {
+                Log::warning("⚠️ FlareSolverr 页面返回目标站限流拦截 (HTTP {$solutionStatus} / Error 1015 / Rate Limited) [{$url}]");
                 return [
-                    'success'          => true,
-                    'status_code'      => $solutionStatus,
+                    'success'          => false,
+                    'status_code'      => $solutionStatus ?: 429,
                     'url'              => $url,
-                    'is_cf'            => false,
-                    'is_rate_limited'  => false,
+                    'is_cf'            => true,
+                    'is_rate_limited'  => true,
                     'via_flaresolverr' => true,
-                    'message'          => 'OK (via FlareSolverr)',
+                    'message'          => "目标站频率限制拦截 (HTTP {$solutionStatus} / Rate Limited)",
                     'html'             => $html,
                 ];
             }
 
-            $failureMessage = $data['message'] ?? $response->body();
-            $solutionStatus = (int) ($data['solution']['status'] ?? 500);
-            $isRateLimited = ($solutionStatus === 429) ||
-                str_contains(strtolower($failureMessage), '429') ||
-                str_contains($failureMessage, '1015') ||
-                str_contains(strtolower($failureMessage), 'rate limit') ||
-                str_contains(strtolower($failureMessage), 'too many requests');
+            Log::info("🎉 FlareSolverr 成功穿透 Cloudflare [{$hostKey} | 耗时 {$fsRes['elapsed']}s]！");
 
-            if ($isRateLimited) {
-                Log::warning("⚠️ FlareSolverr 求解遇到目标站限流拦截: {$failureMessage}");
-            } else {
-                Log::error("FlareSolverr 求解失败 [{$url}]: " . $failureMessage);
+            // 缓存配套的 User-Agent
+            if (!empty($data['solution']['userAgent'])) {
+                $this->cacheUserAgent($data['solution']['userAgent']);
+            }
+
+            // 缓存提取出的 Cookies（含 cf_clearance）
+            if (!empty($data['solution']['cookies'])) {
+                $this->cacheCookies($hostKey, $data['solution']['cookies']);
             }
 
             return [
-                'success'          => false,
+                'success'          => true,
                 'status_code'      => $solutionStatus,
                 'url'              => $url,
-                'is_cf'            => true,
-                'is_rate_limited'  => $isRateLimited,
+                'is_cf'            => false,
+                'is_rate_limited'  => false,
                 'via_flaresolverr' => true,
-                'message'          => 'FlareSolverr 求解失败: ' . $failureMessage,
-                'html'             => '',
-            ];
-        } catch (Throwable $e) {
-            $errMsg = $e->getMessage();
-            $isRateLimited = str_contains(strtolower($errMsg), '429') ||
-                str_contains($errMsg, '1015') ||
-                str_contains(strtolower($errMsg), 'rate limit') ||
-                str_contains(strtolower($errMsg), 'too many requests');
-
-            Log::error("调用 FlareSolverr 发生异常: " . $errMsg);
-            return [
-                'success'          => false,
-                'status_code'      => 0,
-                'url'              => $url,
-                'is_cf'            => true,
-                'is_rate_limited'  => $isRateLimited,
-                'via_flaresolverr' => true,
-                'message'          => '调用 FlareSolverr 发生异常: ' . $errMsg,
-                'html'             => '',
+                'message'          => 'OK (via FlareSolverr)',
+                'html'             => $html,
             ];
         }
-    }
 
-    /**
-     * 确保 FlareSolverr 会话处于活动状态
-     */
-    protected function ensureFlareSolverrSession(string $endpoint, string $sessionId, ?string $proxy = null): void
-    {
-        if (isset($this->readyFlareSolverrSessions[$sessionId])) {
-            return;
+        $failureMessage = $fsRes['message'] ?: ($fsRes['body'] ?: '未知错误');
+        $solutionStatus = (int) ($data['solution']['status'] ?? $fsRes['status_code'] ?: 0);
+        $isRateLimited = !empty($fsRes['rate_limited']) ||
+            ($solutionStatus === 429) ||
+            str_contains(strtolower($failureMessage), '429') ||
+            str_contains($failureMessage, '1015') ||
+            str_contains(strtolower($failureMessage), 'rate limit') ||
+            str_contains(strtolower($failureMessage), 'too many requests');
+
+        if ($isRateLimited) {
+            Log::warning("⚠️ FlareSolverr 求解遇到目标站限流拦截: {$failureMessage}");
+        } elseif (!empty($fsRes['circuit_open']) || !empty($fsRes['backoff']) || !empty($fsRes['lock_timeout'])) {
+            Log::warning("⏭️ FlareSolverr 已跳过 [{$url}]: {$failureMessage}");
+        } else {
+            Log::error("FlareSolverr 求解失败 [{$url}]: {$failureMessage}");
         }
 
-        try {
-            $postData = [
-                'cmd'     => 'sessions.create',
-                'session' => $sessionId,
-            ];
-
-            if (!empty($proxy)) {
-                $postData['proxy'] = ['url' => $proxy];
-            }
-
-            $response = Http::timeout(30)->post($endpoint, $postData);
-            if ($response->successful()) {
-                $data = $response->json();
-                if (($data['status'] ?? '') === 'ok' || str_contains($data['message'] ?? '', 'already exists')) {
-                    $this->readyFlareSolverrSessions[$sessionId] = true;
-                }
-            }
-        } catch (Throwable $e) {
-            Log::warning("FlareSolverr 会话 [{$sessionId}] 初始化异常: " . $e->getMessage());
-        }
-    }
-
-    /**
-     * 销毁指定 FlareSolverr 会话
-     */
-    protected function destroyFlareSolverrSession(string $endpoint, string $sessionId): void
-    {
-        unset($this->readyFlareSolverrSessions[$sessionId]);
-        $this->sessionRequestCounts[$sessionId] = 0;
-
-        try {
-            Http::timeout(10)->post($endpoint, [
-                'cmd'     => 'sessions.destroy',
-                'session' => $sessionId,
-            ]);
-        } catch (Throwable) {}
+        return [
+            'success'          => false,
+            'status_code'      => $solutionStatus,
+            'url'              => $url,
+            'is_cf'            => true,
+            'is_rate_limited'  => $isRateLimited,
+            'via_flaresolverr' => true,
+            'circuit_open'     => !empty($fsRes['circuit_open']),
+            'message'          => 'FlareSolverr 求解失败: ' . $failureMessage,
+            'html'             => '',
+        ];
     }
 
     /**

@@ -22,8 +22,6 @@ use Throwable;
 class VixenCrawlerService
 {
     protected ImageStorageService $imageStorage;
-    protected array $readyFlareSolverrSessions = [];
-    protected array $sessionRequestCounts = [];
 
     public function __construct(?ImageStorageService $imageStorage = null)
     {
@@ -986,56 +984,7 @@ class VixenCrawlerService
     }
 
     /**
-     * 确保 FlareSolverr 专属长效会话（Session）处于可用状态
-     */
-    protected function ensureFlareSolverrSession(string $endpoint, string $sessionId): void
-    {
-        if (isset($this->readyFlareSolverrSessions[$sessionId])) {
-            return;
-        }
-
-        try {
-            $postData = [
-                'cmd'     => 'sessions.create',
-                'session' => $sessionId,
-            ];
-
-            $proxy = config('services.crawler.proxy');
-            if (!empty($proxy)) {
-                $postData['proxy'] = ['url' => $proxy];
-            }
-
-            $response = Http::timeout(30)->post($endpoint, $postData);
-            if ($response->successful()) {
-                $data = $response->json();
-                if (($data['status'] ?? '') === 'ok' || str_contains($data['message'] ?? '', 'already exists')) {
-                    $this->readyFlareSolverrSessions[$sessionId] = true;
-                }
-            }
-        } catch (Throwable $e) {
-            Log::warning("FlareSolverr 会话 [{$sessionId}] 初始化异常: " . $e->getMessage());
-        }
-    }
-
-    /**
-     * 销毁 FlareSolverr 指定会话
-     */
-    protected function destroyFlareSolverrSession(string $endpoint, string $sessionId): void
-    {
-        unset($this->readyFlareSolverrSessions[$sessionId]);
-        $this->sessionRequestCounts[$sessionId] = 0;
-
-        try {
-            Http::timeout(10)->post($endpoint, [
-                'cmd'     => 'sessions.destroy',
-                'session' => $sessionId,
-            ]);
-        } catch (Throwable) {
-        }
-    }
-
-    /**
-     * 抓取网页 HTML 内容（极速升级版：会话保持 + 智能快速通道 + FlareSolverr 自动解盾）
+     * 抓取网页 HTML 内容（智能快速通道 + FlareSolverr 无状态串行自动解盾）
      */
     protected function fetchHtml(string $url, array $params = []): string
     {
@@ -1144,121 +1093,84 @@ class VixenCrawlerService
     }
 
     /**
-     * 通过 FlareSolverr 执行长效 Session 穿透（秒级复用会话与 Cloudflare 验证状态）
+     * 通过 FlareSolverr 执行无状态单次穿透（经全局串行锁、退避与熔断保护）
      */
     protected function fetchViaFlareSolverr(string $flaresolverrUrl, string $url, array $params = []): string
     {
-        try {
-            if (!empty($params)) {
-                $url .= (str_contains($url, '?') ? '&' : '?') . http_build_query($params);
+        if (!empty($params)) {
+            $url .= (str_contains($url, '?') ? '&' : '?') . http_build_query($params);
+        }
+
+        $host = parse_url($url, PHP_URL_HOST) ?: 'default';
+        $hostKey = strtolower(preg_replace('/^www\./i', '', $host)); // 如 vixen.com, deeper.com
+
+        Log::info("FlareSolverr 发起无状态请求 [{$hostKey}]: {$url}");
+
+        $postData = [
+            'cmd'        => 'request.get',
+            'url'        => $url,
+            'maxTimeout' => 60000,
+        ];
+
+        $proxy = config('services.crawler.proxy');
+        if (!empty($proxy)) {
+            $postData['proxy'] = ['url' => $proxy];
+        }
+
+        $fsRes = app(FlareSolverrClient::class)->request($flaresolverrUrl, $postData, 75);
+        $data = $fsRes['data'] ?? [];
+
+        if ($fsRes['ok'] && !empty($data['solution']['response'])) {
+            Log::info("FlareSolverr 成功获取网页 [{$hostKey} | 耗时 {$fsRes['elapsed']}s]！");
+
+            // 标记该域名处于盾保护下，后续页面优先秒级复用
+            $this->markHostCfProtected($hostKey);
+
+            // 1. 提取并全局缓存配套的真实浏览器 User-Agent（有效期 24 小时）
+            if (!empty($data['solution']['userAgent'])) {
+                try {
+                    Redis::setex('crawler:user_agent', 86400, $data['solution']['userAgent']);
+                    Redis::setex('vixen_user_agent', 86400, $data['solution']['userAgent']);
+                } catch (Throwable) {
+                }
             }
 
-            $host = parse_url($url, PHP_URL_HOST) ?: 'default';
-            $hostKey = strtolower(preg_replace('/^www\./i', '', $host)); // 如 vixen.com, deeper.com
-            $sessionId = 'sess_' . preg_replace('/[^a-zA-Z0-9_]/', '_', $hostKey);
-
-            $cleanUrl = rtrim($flaresolverrUrl, '/');
-            $endpoint = str_ends_with($cleanUrl, '/v1') ? $cleanUrl : "{$cleanUrl}/v1";
-
-            // 确保该片商的专属 Chromium 会话处于运行状态
-            $this->ensureFlareSolverrSession($endpoint, $sessionId);
-
-            // 💡 防内存泄漏与防止 Chrome 标签页崩溃：单 Session 连续请求超过 15 次时，主动重建会话以释放浏览器内存
-            $this->sessionRequestCounts[$sessionId] = ($this->sessionRequestCounts[$sessionId] ?? 0) + 1;
-            if ($this->sessionRequestCounts[$sessionId] > 15) {
-                Log::info("FlareSolverr 会话 [{$sessionId}] 连续请求达 {$this->sessionRequestCounts[$sessionId]} 次，主动重置会话释放 Chromium 内存...");
-                $this->destroyFlareSolverrSession($endpoint, $sessionId);
-                $this->ensureFlareSolverrSession($endpoint, $sessionId);
-                $this->sessionRequestCounts[$sessionId] = 1;
-            }
-
-            $startTime = microtime(true);
-            Log::info("FlareSolverr 发起请求 [会话: {$sessionId}]: {$url}");
-
-            $postData = [
-                'cmd'        => 'request.get',
-                'url'        => $url,
-                'session'    => $sessionId,
-                'maxTimeout' => 60000,
-            ];
-
-            $proxy = config('services.crawler.proxy');
-            if (!empty($proxy)) {
-                $postData['proxy'] = ['url' => $proxy];
-            }
-
-            $response = Http::timeout(75)->post($endpoint, $postData);
-            $data = $response->json() ?? [];
-
-            // 容错处理：若 session 失效、浏览器标签页崩溃(tab crashed)或 chromedriver 异常（FlareSolverr 返回 HTTP 500），清理后尝试重建并重试
-            $status = $data['status'] ?? '';
-            $errMsg = strtolower($data['message'] ?? '');
-            $needsRecreate = ($status === 'error' || $response->serverError()) && (
-                str_contains($errMsg, 'session') ||
-                str_contains($errMsg, 'tab crashed') ||
-                str_contains($errMsg, 'chromedriver')
-            );
-
-            if ($needsRecreate) {
-                Log::warning("FlareSolverr 会话 [{$sessionId}] 异常/失效 (" . ($data['message'] ?? $response->body()) . ")，正在销毁并重建...");
-                $this->destroyFlareSolverrSession($endpoint, $sessionId);
-                $this->ensureFlareSolverrSession($endpoint, $sessionId);
-
-                $response = Http::timeout(75)->post($endpoint, $postData);
-                $data = $response->json() ?? [];
-            }
-
-            if (($data['status'] ?? '') === 'ok' && !empty($data['solution']['response'])) {
-                    $elapsed = round(microtime(true) - $startTime, 2);
-                    Log::info("FlareSolverr 成功获取网页 [{$hostKey} | 耗时 {$elapsed}s]！");
-
-                    // 标记该域名处于盾保护下，后续页面优先秒级复用
-                    $this->markHostCfProtected($hostKey);
-
-                    // 1. 提取并全局缓存配套的真实浏览器 User-Agent（有效期 24 小时）
-                    if (!empty($data['solution']['userAgent'])) {
-                        try {
-                            Redis::setex('crawler:user_agent', 86400, $data['solution']['userAgent']);
-                            Redis::setex('vixen_user_agent', 86400, $data['solution']['userAgent']);
-                        } catch (Throwable) {
-                        }
-                    }
-
-                    // 2. 提取并隔离缓存该域名专属的 Cookies 与 cf_clearance（有效期 2 小时，供 ImageStorageService 复用）
-                    if (!empty($data['solution']['cookies'])) {
-                        $cookiePairs = [];
-                        foreach ($data['solution']['cookies'] as $c) {
-                            if (!empty($c['name']) && isset($c['value'])) {
-                                $cookiePairs[] = "{$c['name']}={$c['value']}";
-                                if ($c['name'] === 'cf_clearance') {
-                                    try {
-                                        Redis::setex("crawler:cf_clearance:{$hostKey}", 7200, $c['value']);
-                                        if ($hostKey === 'vixen.com') {
-                                            Redis::setex('vixen_cf_clearance', 7200, $c['value']);
-                                        }
-                                    } catch (Throwable) {
-                                    }
-                                }
-                            }
-                        }
-
-                        if (!empty($cookiePairs)) {
+            // 2. 提取并隔离缓存该域名专属的 Cookies 与 cf_clearance（有效期 2 小时，供 ImageStorageService 复用）
+            if (!empty($data['solution']['cookies'])) {
+                $cookiePairs = [];
+                foreach ($data['solution']['cookies'] as $c) {
+                    if (!empty($c['name']) && isset($c['value'])) {
+                        $cookiePairs[] = "{$c['name']}={$c['value']}";
+                        if ($c['name'] === 'cf_clearance') {
                             try {
-                                Redis::setex("crawler:cookie_str:{$hostKey}", 7200, implode('; ', $cookiePairs));
+                                Redis::setex("crawler:cf_clearance:{$hostKey}", 7200, $c['value']);
+                                if ($hostKey === 'vixen.com') {
+                                    Redis::setex('vixen_cf_clearance', 7200, $c['value']);
+                                }
                             } catch (Throwable) {
                             }
                         }
                     }
+                }
 
-                    return $data['solution']['response'];
+                if (!empty($cookiePairs)) {
+                    try {
+                        Redis::setex("crawler:cookie_str:{$hostKey}", 7200, implode('; ', $cookiePairs));
+                    } catch (Throwable) {
+                    }
+                }
             }
 
-            Log::error("FlareSolverr 求解失败 [{$hostKey}]: " . $response->body());
-            return '';
-        } catch (Throwable $e) {
-            Log::error("调用 FlareSolverr 发生异常: " . $e->getMessage());
-            return '';
+            return $data['solution']['response'];
         }
+
+        if (!empty($fsRes['circuit_open']) || !empty($fsRes['backoff']) || !empty($fsRes['lock_timeout'])) {
+            Log::warning("⏭️ FlareSolverr 已跳过 [{$hostKey}]: {$fsRes['message']}");
+        } else {
+            Log::error("FlareSolverr 求解失败 [{$hostKey}]: {$fsRes['message']}");
+        }
+
+        return '';
     }
 }
 

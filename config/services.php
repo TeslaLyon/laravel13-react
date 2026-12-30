@@ -77,7 +77,13 @@ return [
     |--------------------------------------------------------------------------
     */
     'flaresolverr' => [
-        'url' => env('FLARESOLVERR_URL', 'http://flaresolverr:8191/v1'),
+        'url'               => env('FLARESOLVERR_URL', 'http://flaresolverr:8191/v1'),
+        'lock_wait'         => (int) env('FLARESOLVERR_LOCK_WAIT', 90),
+        'lock_ttl'          => (int) env('FLARESOLVERR_LOCK_TTL', 120),
+        'cooldown_seconds'  => (int) env('FLARESOLVERR_COOLDOWN_SECONDS', 1),
+        'failure_threshold' => (int) env('FLARESOLVERR_FAILURE_THRESHOLD', 2),
+        'backoff_seconds'   => (int) env('FLARESOLVERR_BACKOFF_SECONDS', 15),
+        'circuit_cooldown'  => (int) env('FLARESOLVERR_CIRCUIT_COOLDOWN', 300),
     ],
 
     /*

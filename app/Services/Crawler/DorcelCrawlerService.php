@@ -37,11 +37,6 @@ class DorcelCrawlerService
     protected ?Channel $channel = null;
 
     /**
-     * FlareSolverr 会话状态标记
-     */
-    protected array $readyFlareSolverrSessions = [];
-
-    /**
      * 设置控制台实时日志输出回调
      */
     public function setLogger(Closure $logger): self
@@ -1343,70 +1338,38 @@ class DorcelCrawlerService
     }
 
     /**
-     * 调度 FlareSolverr 求解并获取页面 HTML
+     * 调度 FlareSolverr 无状态单次求解并获取页面 HTML（经全局串行锁、退避与熔断保护）
      */
     protected function fetchViaFlareSolverr(string $flaresolverrUrl, string $url, array $params = []): string
     {
-        $cleanUrl = rtrim($flaresolverrUrl, '/');
-        $endpoint = str_ends_with($cleanUrl, '/v1') ? $cleanUrl : "{$cleanUrl}/v1";
-        $sessionId = 'sess_dorcel';
-
         if (!empty($params)) {
             $url .= (str_contains($url, '?') ? '&' : '?') . http_build_query($params);
         }
 
-        try {
-            if (!isset($this->readyFlareSolverrSessions[$sessionId])) {
-                $postSession = ['cmd' => 'sessions.create', 'session' => $sessionId];
-                $proxy = config('services.crawler.proxy');
-                if (!empty($proxy)) {
-                    $postSession['proxy'] = ['url' => $proxy];
-                }
-                $sessRes = Http::timeout(25)->post($endpoint, $postSession);
-                if ($sessRes->successful()) {
-                    $this->readyFlareSolverrSessions[$sessionId] = true;
-                }
-            }
-
-            $postData = [
-                'cmd'        => 'request.get',
-                'url'        => $url,
-                'session'    => $sessionId,
-                'maxTimeout' => 45000,
-            ];
-            $proxy = config('services.crawler.proxy');
-            if (!empty($proxy)) {
-                $postData['proxy'] = ['url' => $proxy];
-            }
-
-            $response = Http::timeout(55)->post($endpoint, $postData);
-            $data = $response->json() ?? [];
-
-            if (($data['status'] ?? '') === 'ok' && !empty($data['solution']['response'])) {
-                return $data['solution']['response'];
-            }
-
-            $this->destroyFlareSolverrSession($endpoint, $sessionId);
-            return '';
-        } catch (Throwable $e) {
-            $this->log("❌ FlareSolverr 请求异常: " . $e->getMessage(), 'error');
-            $this->destroyFlareSolverrSession($endpoint, $sessionId);
-            return '';
+        $postData = [
+            'cmd'        => 'request.get',
+            'url'        => $url,
+            'maxTimeout' => 45000,
+        ];
+        $proxy = config('services.crawler.proxy');
+        if (!empty($proxy)) {
+            $postData['proxy'] = ['url' => $proxy];
         }
-    }
 
-    /**
-     * 销毁 FlareSolverr 会话
-     */
-    protected function destroyFlareSolverrSession(string $endpoint, string $sessionId): void
-    {
-        unset($this->readyFlareSolverrSessions[$sessionId]);
-        try {
-            Http::timeout(10)->post($endpoint, [
-                'cmd'     => 'sessions.destroy',
-                'session' => $sessionId,
-            ]);
-        } catch (Throwable) {}
+        $fsRes = app(FlareSolverrClient::class)->request($flaresolverrUrl, $postData, 55);
+        $data = $fsRes['data'] ?? [];
+
+        if ($fsRes['ok'] && !empty($data['solution']['response'])) {
+            return $data['solution']['response'];
+        }
+
+        if (!empty($fsRes['circuit_open']) || !empty($fsRes['backoff']) || !empty($fsRes['lock_timeout'])) {
+            $this->log("⏭️ FlareSolverr 已跳过: {$fsRes['message']}", 'warn');
+        } else {
+            $this->log("❌ FlareSolverr 穿透失败: {$fsRes['message']}", 'error');
+        }
+
+        return '';
     }
 
     /**

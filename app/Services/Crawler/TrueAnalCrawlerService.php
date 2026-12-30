@@ -983,23 +983,26 @@ class TrueAnalCrawlerService
             $this->log("⚠️ 直接请求 [{$url}] 异常: {$e->getMessage()}，准备调用 FlareSolverr...", 'warn');
         }
 
-        // 调用 FlareSolverr 解盾
-        try {
-            $this->log("🛡️ 调用 FlareSolverr 请求: {$url} ...", 'info');
-            $fsResponse = Http::timeout(60)->post($flaresolverrUrl, [
-                'cmd'        => 'request.get',
-                'url'        => $url,
-                'maxTimeout' => 45000,
-            ]);
+        // 调用 FlareSolverr 解盾（经全局串行锁、退避与熔断保护）
+        $this->log("🛡️ 调用 FlareSolverr 无状态请求: {$url} ...", 'info');
+        $payload = [
+            'cmd'        => 'request.get',
+            'url'        => $url,
+            'maxTimeout' => 45000,
+        ];
+        if (!empty($proxy)) {
+            $payload['proxy'] = ['url' => $proxy];
+        }
 
-            if ($fsResponse->successful()) {
-                $resData = $fsResponse->json();
-                if (($resData['status'] ?? '') === 'ok') {
-                    return $resData['solution']['response'] ?? '';
-                }
-            }
-        } catch (Throwable $e) {
-            $this->log("❌ FlareSolverr 请求异常: {$e->getMessage()}", 'error');
+        $fsRes = app(FlareSolverrClient::class)->request($flaresolverrUrl, $payload, 60);
+        if ($fsRes['ok']) {
+            return $fsRes['data']['solution']['response'] ?? '';
+        }
+
+        if (!empty($fsRes['circuit_open']) || !empty($fsRes['backoff']) || !empty($fsRes['lock_timeout'])) {
+            $this->log("⏭️ FlareSolverr 已跳过: {$fsRes['message']}", 'warn');
+        } else {
+            $this->log("❌ FlareSolverr 请求失败: {$fsRes['message']}", 'error');
         }
 
         return '';
